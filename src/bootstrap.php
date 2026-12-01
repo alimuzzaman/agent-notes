@@ -257,6 +257,7 @@ require __DIR__ . '/markdown.php';
 require __DIR__ . '/notes.php';
 require __DIR__ . '/ratelimit.php';
 require __DIR__ . '/mcp.php';
+require __DIR__ . '/note_uploads.php';
 require __DIR__ . '/pdf.php';
 require __DIR__ . '/export.php';
 require __DIR__ . '/assets.php';

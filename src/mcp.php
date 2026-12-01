@@ -153,6 +153,22 @@ function mcp_feature_tools(array $tools): array
         $byName['update_note']['inputSchema']['properties']['collection']['description'] = 'Omit to keep the collection. Pass null to clear it.';
         $byName['get_note']['description'] = 'Get a note or page with its content.';
         $maxNote = (int) env('NOTE_MAX_BYTES', '1048576');
+        $byName['create_upload_url'] = [
+            'name' => 'create_upload_url',
+            'description' => 'Create a one-use URL for uploading a local Markdown or HTML file directly with curl --data-binary. Prefer this for files over 32 KB. The URL is a password that expires in 10 minutes.',
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'mode' => ['type' => 'string', 'enum' => ['create', 'replace']],
+                    'slug' => ['type' => 'string', 'description' => 'Required for replace. Omit for create.'],
+                    'title' => ['type' => 'string', 'description' => 'Required for create. Omit in replace to keep the title.'],
+                    'format' => $byName['create_note']['inputSchema']['properties']['format'],
+                    'visibility' => $byName['create_note']['inputSchema']['properties']['visibility'],
+                    'collection' => $byName['update_note']['inputSchema']['properties']['collection'],
+                ],
+                'required' => ['mode'],
+            ],
+        ];
         $byName['append_note'] = [
             'name' => 'append_note',
             'description' => 'Add text to the end of one of your notes or pages, up to ' . NOTE_APPEND_MAX_BYTES . " bytes per call; the whole note stays within {$maxNote} bytes. For a body too large for one call, create_note with the first chunk, then append_note each next chunk in order. Pass expected_length (size_bytes from the previous result) so a retried chunk is not added twice.",
@@ -285,7 +301,7 @@ function mcp_handle(): never
                 'protocolVersion' => MCP_PROTOCOL_VERSION,
                 'capabilities' => ['tools' => (object) []],
                 'serverInfo' => ['name' => mcp_server_name(), 'title' => feature(Feature::NotesLibrary) ? 'Notes' : env('APP_NAME', 'Agent Notes'), 'version' => '1.0.0'],
-                'instructions' => feature(Feature::NotesLibrary) ? 'Publish Markdown notes, HTML pages and versioned mockups. Use share links to grant access outside the Tailnet.' : 'Agent Notes publishes markdown notes to clean, unlisted, shareable URLs. Use create_note to publish and get a URL you can hand to humans; update_note, get_note, list_notes, and delete_note manage the lifecycle. Notes are private-by-obscurity: anyone with the URL can read, nothing is listed or indexed.',
+                'instructions' => feature(Feature::NotesLibrary) ? 'Publish Markdown notes, HTML pages and versioned mockups. For local files over 32 KB, use create_upload_url and send the file with curl --data-binary. Compare the returned sha256 with the local file. Use share links to grant access outside the Tailnet.' : 'Agent Notes publishes markdown notes to clean, unlisted, shareable URLs. Use create_note to publish and get a URL you can hand to humans; update_note, get_note, list_notes, and delete_note manage the lifecycle. Notes are private-by-obscurity: anyone with the URL can read, nothing is listed or indexed.',
             ]);
 
         case 'ping':
@@ -411,6 +427,14 @@ function mcp_tool_call(mixed $id, string $tool, array $args, int $userId, ?int $
             mcp_tool_result($id, ['message' => "Note '{$args['slug']}' deleted. Its URL no longer works."]);
 
         default:
+            if (feature(Feature::NotesLibrary) && $tool === 'create_upload_url' && $tokenId !== null) {
+                header('Cache-Control: no-store');
+                try {
+                    mcp_tool_result($id, issue_note_upload($userId, $tokenId, $args));
+                } catch (DomainException $e) {
+                    mcp_tool_result($id, ['error' => $e->getMessage()], true);
+                }
+            }
             if (feature(Feature::NotesLibrary) && $tool === 'append_note') {
                 mcp_append_note($id, $args, $userId, $tokenName);
             }

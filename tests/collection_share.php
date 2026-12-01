@@ -181,6 +181,62 @@ try {
     $got = $call('get_note', ['slug' => $race['slug']]);
     check($got['size_bytes'] === 5001 && strlen($got['content']) === 5001, 'size_bytes matches the body after concurrent appends.');
 
+    // A shell upload sends file bytes directly to the tailnet listener.
+    check(isset($tools['create_upload_url']), 'File upload is listed.');
+    $mint = fn(array $args = []) => $call('create_upload_url', $args + (
+        ($args['mode'] ?? 'create') === 'create' ? ['mode' => 'create', 'title' => 'File upload'] : []
+    ));
+    $upload = function (array $grant, string $content, array $headers = [], ?string $path = null, ?int $port = null) use ($tailnet): array {
+        $url = parse_url($grant['upload_url']);
+        return fixture_http($port ?? $tailnet, $path ?? $url['path'],
+            ['Authorization: Basic ' . base64_encode($url['user'] . ':' . $url['pass']), ...$headers], $content);
+    };
+    $gzip = ['Content-Encoding: gzip'];
+    $grant = $mint(['title' => 'Large page', 'format' => 'html', 'collection' => 'upload-fixtures']);
+    $html = '<!doctype html><title>Fixture</title><pre>' . str_repeat("日本語\n", 30715) . '</pre>';
+    $file = "{$root}/upload.html";
+    file_put_contents($file, $html);
+    $process = proc_open(['curl', '--silent', '--show-error', '--fail-with-body', '--data-binary', '@' . $file, '--config', '-'],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['file', '/dev/null', 'w']], $pipes);
+    check(is_resource($process), 'curl starts.');
+    fwrite($pipes[0], 'url = "' . $grant['upload_url'] . '"' . "\n");
+    fclose($pipes[0]);
+    $receipt = json_decode(stream_get_contents($pipes[1]), true);
+    fclose($pipes[1]);
+    check(proc_close($process) === 0 && $receipt['sha256'] === hash_file('sha256', $file)
+        && $receipt['size_bytes'] === filesize($file), 'curl stores a 300 KB file with the same SHA-256.');
+    check($receipt['visibility'] === 'tailnet' && $receipt['collection'] === 'upload-fixtures'
+        && $receipt['format'] === 'html', 'Create applies metadata and defaults to Tailnet.');
+    check($call('get_note', ['slug' => $receipt['slug']])['content'] === $html, 'HTML bytes round-trip.');
+    check($upload($grant, 'replay')[0] === 404, 'A used URL cannot be replayed.');
+
+    $replace = $mint(['mode' => 'replace', 'slug' => $receipt['slug']]);
+    check($upload($replace, 'other note', path: '/note-upload/' . $big['slug'])[0] === 404, 'A URL cannot replace a different note.');
+    check($upload($replace, 'other listener', port: $public)[0] === 404, 'Uploads are closed on the public listener.');
+    check($upload($replace, gzencode(str_repeat('x', 1048577)), $gzip)[0] === 413, 'Decoded size is capped.');
+    check($upload($replace, "not a gzip", $gzip)[0] === 400, 'Invalid gzip fails.');
+    check($upload($replace, substr(gzencode('truncated'), 0, -3), $gzip)[0] === 400, 'Truncated gzip fails.');
+    check($upload($replace, gzencode('body') . 'garbage', $gzip)[0] === 400, 'Trailing bytes fail.');
+    $body = str_repeat("replacement\r\n", 23000);
+    [$status, $headers, $json] = $upload($replace, gzencode($body), $gzip);
+    $stored = json_decode($json, true);
+    check($status === 200 && $headers['cache-control'] === 'no-store' && $stored['slug'] === $receipt['slug']
+        && $stored['size_bytes'] === strlen($body) && $stored['sha256'] === hash('sha256', $body)
+        && $stored['collection'] === 'upload-fixtures' && $stored['title'] === 'Large page', 'Gzip replaces the exact note byte for byte.');
+    fixture_mcp($tailnet, $other, 'create_upload_url', ['mode' => 'replace', 'slug' => $receipt['slug']], true);
+    $expired = $mint();
+    $pdo->prepare('UPDATE note_uploads SET expires_at = UTC_TIMESTAMP() - INTERVAL 1 MINUTE WHERE token_hash = ?')
+        ->execute([hash('sha256', parse_url($expired['upload_url'], PHP_URL_PASS))]);
+    check($upload($expired, 'expired')[0] === 404, 'An expired URL is rejected.');
+
+    $revokedToken = bin2hex(random_bytes(16));
+    $revokedHash = hash('sha256', $revokedToken);
+    $pdo->prepare("INSERT INTO api_tokens (user_id, name, token_hash, prefix) VALUES (1, 'revocable', ?, 'fixture')")
+        ->execute([$revokedHash]);
+    $revocable = fixture_mcp($tailnet, $revokedToken, 'create_upload_url', ['mode' => 'create', 'title' => 'Revocable']);
+    $pdo->prepare('UPDATE api_tokens SET revoked_at = UTC_TIMESTAMP() WHERE token_hash = ?')->execute([$revokedHash]);
+    check($upload($revocable, 'revoked')[0] === 404, 'Revoking the API token cancels its pending uploads.');
+
     // ---- collection share fixtures -----------------------------------------------------------------
     $key = fn(int $owner, string $collection): string => substr(hash('sha256', "collection-share\0{$owner}\0{$collection}"), 0, 32);
     $app = "http://127.0.0.1:{$tailnet}/n/";
@@ -367,7 +423,7 @@ try {
     }
     check($budget() === $spent, 'Inactive links still cost no guesses.');
 
-    echo "collection_share: append_note chunks and retries, collection links scoped to one Owner's collection, read-only, revocable and expiring\n";
+    echo "collection_share: direct uploads, append_note chunks and retries, collection links scoped to one Owner's collection, read-only, revocable and expiring\n";
 } finally {
     foreach ($servers as $server) {
         if (is_resource($server)) {

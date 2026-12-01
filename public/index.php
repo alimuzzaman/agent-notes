@@ -18,6 +18,10 @@ if ($path === '/mcp') {
     mcp_handle();
 }
 
+if (feature(Feature::NotesLibrary) && preg_match('#^/note-upload(?:/([A-Za-z0-9-]{1,43}))?$#D', $path, $m)) {
+    handle_note_upload($m[1] ?? null);
+}
+
 if (feature(Feature::NotesLibrary) && ($method === 'GET' || $method === 'HEAD')) {
     if (in_array($path, ['/', '/n', '/m'], true) || preg_match('#^/n/c/[a-z0-9][a-z0-9-]{0,119}$#D', $path)) {
         library_index($path);

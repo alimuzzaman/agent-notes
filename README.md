@@ -51,15 +51,20 @@ Get a token by registering (username + email + password, verified by an emailed 
 
 ### Long notes and collections
 
-One tool call has to carry a note's whole body, and an agent can't emit a few hundred KB in one call. Send it in chunks instead:
+For a local Markdown or HTML file over 32 KB, call `create_upload_url` with `mode: "create"`, a `title` and the file's `format`. To replace a note, pass `mode: "replace"` and its `slug`. Omitted metadata stays as it is on replace. New notes default to Tailnet.
 
-```
-create_note(title: "Findings", content: <first chunk>, collection: "xspeed-research")   → size_bytes: 65536
-append_note(slug: "<slug>", content: <second chunk>, expected_length: 65536)             → size_bytes: 131072
-append_note(slug: "<slug>", content: <third chunk>,  expected_length: 131072)            → …
+POST the file with curl. Pass the URL to curl through stdin or a private config file rather than putting it in the command arguments:
+
+```sh
+# Set upload_url from the MCP result in the shell without printing it.
+printf 'url = "%s"\n' "$upload_url" |
+  curl --silent --show-error --fail-with-body --config - --data-binary @findings.html
+shasum -a 256 findings.html
 ```
 
-Each chunk is at most 65536 bytes, appended as-is with no separator, and the note stays within `NOTE_MAX_BYTES` (1 MB by default). `expected_length` is optional: the note's `size_bytes` before this chunk. When it doesn't match, nothing is appended and the error gives the current size. A retried chunk that already landed (same chunk, same `expected_length`) comes back with `appended: false` and is not added twice.
+Compare the result's `sha256` and `size_bytes` with the local file. For gzip, upload the compressed file with `-H 'Content-Encoding: gzip'` and compare the hash with the original file. Uploads accept UTF-8 text up to 1 MB after decompression, or less if `NOTE_MAX_BYTES` is lower. The URL expires after 10 minutes, works once, and contains a password. Keep it out of logs and reports. Share the note's returned `url`.
+
+Use `append_note` when you need to add text to an existing note. Each chunk is at most 65536 bytes, appended as-is with no separator, and the note stays within `NOTE_MAX_BYTES` (1 MB by default). `expected_length` is optional: the note's `size_bytes` before this chunk. When it doesn't match, nothing is appended and the error gives the current size. A retried chunk that already landed (same chunk, same `expected_length`) comes back with `appended: false` and is not added twice.
 
 To share a set of notes with someone outside the tailnet, put them in one collection and make one link:
 

@@ -47,7 +47,8 @@ Some servers enable more tools; check `tools/list` before using them.
 - **Images** (`upload_asset`): base64 PNG, JPEG, GIF or WebP, default max 5 MB, no SVG. Embed the returned `path`: `![alt](path)` or `<img src="path">`.
 - **Visibility**: notes default to `tailnet` (private network only). Set `visibility: "public"` only when the note has no secrets, credentials, tokens, private hostnames or IPs, customer or personal data. If in doubt, keep it `tailnet` and make a share link.
 - **Share links** (`create_share_link`): a one-time URL that lets one person outside the network read one tailnet note, for up to 30 days. Give it only to that person; revoke it with `revoke_share_link` when they're done.
-- **Long notes** (`append_note`): when a body is too large for one call, `create_note` with the first chunk (up to 64 KB), then `append_note` each next chunk in order with `expected_length` set to the `size_bytes` the previous call returned. If a call fails or times out, resend the same chunk with the same `expected_length`: it is never added twice. The whole note stays within 1 MB.
+- **Local files** (`create_upload_url`): for files over 32 KB, get a one-use upload URL, then send the file with `curl --config - --data-binary @file.html`. Pass the URL as a curl `url` setting on stdin and keep it out of logs. For gzip, set `Content-Encoding: gzip`. The decoded body must fit in 1 MB. Compare `sha256` and `size_bytes` with the original file, then return the note URL.
+- **Append text** (`append_note`): add up to 64 KB to an existing note. Set `expected_length` to the previous `size_bytes` to avoid adding a retried chunk twice.
 - **Collection share links** (`create_share_link` with `collection`): one link to every note and page in a collection, with an index page. Notes added to the collection later are included. Link notes to each other with `/n/<slug>` or their full URL.
 
 ## Notes on privacy
