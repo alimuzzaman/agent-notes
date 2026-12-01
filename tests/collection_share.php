@@ -61,6 +61,33 @@ function fixture_mcp(int $port, string $token, string $tool, array $args = [], b
     return json_decode($out['content'][0]['text'], true, flags: JSON_THROW_ON_ERROR);
 }
 
+/** Send MCP calls to independent fixture servers and return their results in request order. */
+function fixture_parallel(array $ports, string $token, array $calls): array
+{
+    $multi = curl_multi_init();
+    $handles = [];
+    foreach ($calls as $index => [$tool, $args]) {
+        $port = $ports[$index % count($ports)];
+        $curl = curl_init("http://127.0.0.1:{$port}/mcp");
+        curl_setopt_array($curl, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 30,
+            CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}", 'Content-Type: application/json'],
+            CURLOPT_POSTFIELDS => json_encode(['jsonrpc' => '2.0', 'id' => 1, 'method' => 'tools/call', 'params' => ['name' => $tool, 'arguments' => $args]])]);
+        curl_multi_add_handle($multi, $curl);
+        $handles[] = $curl;
+    }
+    do {
+        check(curl_multi_exec($multi, $running) === CURLM_OK, 'Could not run parallel requests.');
+        if ($running > 0) {
+            curl_multi_select($multi);
+        }
+    } while ($running > 0);
+    return array_map(function ($curl) {
+        $out = json_decode(curl_multi_getcontent($curl), true)['result'] ?? [];
+        check(isset($out['content'][0]['text']), 'Parallel call failed: ' . substr((string) curl_multi_getcontent($curl), 0, 250));
+        return [$out['isError'] ?? false, json_decode($out['content'][0]['text'], true)];
+    }, $handles);
+}
+
 $repo = dirname(__DIR__);
 $database = 'an_fixture_' . bin2hex(random_bytes(6));
 $root = sys_get_temp_dir() . '/' . $database;
@@ -91,8 +118,9 @@ try {
         ->execute([hash('sha256', $session)]);
 
     $tailnet = fixture_port();
+    $peer = fixture_port();
     $public = fixture_port();
-    foreach (['tailnet' => $tailnet, 'public' => $public] as $scope => $port) {
+    foreach ([$tailnet => 'tailnet', $peer => 'tailnet', $public => 'public'] as $port => $scope) {
         $env = [
             'DB_HOST' => '127.0.0.1', 'DB_PORT' => $dbPort, 'DB_DATABASE' => $database, 'DB_USERNAME' => 'root',
             'FEATURE_NOTES_LIBRARY' => 'true', 'FEATURE_VISIBILITY' => 'true', 'FEATURE_HTML_NOTES' => 'true',
@@ -101,7 +129,7 @@ try {
             'APP_URL' => "http://127.0.0.1:{$tailnet}", 'PUBLIC_URL' => "https://127.0.0.1:{$public}",
             'ASSET_STORAGE_PATH' => "{$root}/assets", 'FIXTURE_SCOPE' => $scope,
         ];
-        $log = "{$root}/{$scope}.log";
+        $log = "{$root}/{$scope}-{$port}.log";
         $cmd = [PHP_BINARY, '-d', 'variables_order=EGPCS', '-d', 'display_errors=0', '-S', "127.0.0.1:{$port}", "{$root}/serve.php"];
         $servers[] = proc_open($cmd, [0 => ['file', '/dev/null', 'r'], 1 => ['file', $log, 'a'], 2 => ['file', $log, 'a']], $pipes, $root, $env);
         for ($try = 0; $try < 50 && !($socket = @fsockopen('127.0.0.1', $port)); $try++) {
@@ -140,13 +168,35 @@ try {
     check($call('append_note', ['slug' => $near['slug'], 'content' => str_repeat('y', 10)])['size_bytes'] === 1048576, 'An append up to the limit fits.');
     $call('delete_note', ['slug' => $near['slug']]);
 
+    // Concurrent appends: one winner per expected_length, and every reported size belongs to its body.
+    $race = $call('create_note', ['title' => 'Race', 'content' => 'x']);
+    $results = fixture_parallel([$tailnet, $peer], $token, array_map(fn($i) => ['append_note',
+        ['slug' => $race['slug'], 'content' => str_pad("c{$i}", 1000, '.'), 'expected_length' => 1]], range(1, 8)));
+    check(count(array_filter($results, fn($r) => !$r[0] && $r[1]['appended'])) === 1, 'Exactly one racing chunk lands at one expected_length.');
+    $results = fixture_parallel([$tailnet, $peer], $token, array_map(fn($i) => ['append_note',
+        ['slug' => $race['slug'], 'content' => str_pad("k{$i}", 500, '.')]], range(1, 8)));
+    $sizes = array_map(fn($r) => $r[1]['size_bytes'] ?? null, $results);
+    sort($sizes);
+    check($sizes === range(1501, 5001, 500), 'Each concurrent append reports the size its own chunk made: ' . json_encode($sizes));
+    $got = $call('get_note', ['slug' => $race['slug']]);
+    check($got['size_bytes'] === 5001 && strlen($got['content']) === 5001, 'size_bytes matches the body after concurrent appends.');
+
     // ---- collection share fixtures -----------------------------------------------------------------
+    $key = fn(int $owner, string $collection): string => substr(hash('sha256', "collection-share\0{$owner}\0{$collection}"), 0, 32);
+    $app = "http://127.0.0.1:{$tailnet}/n/";
+    $pub = "https://127.0.0.1:{$public}/n/";
     $png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
     $page = $call('create_note', ['title' => 'Research page', 'content' => '<p>page</p>', 'kind' => 'page', 'collection' => 'research', 'filename' => '02-page']);
-    $intro = "See [the page](http://127.0.0.1:{$tailnet}/n/{$page['slug']}) and [part](/n/{$big['slug']}).\n";
+    $intro = "See [the page]({$app}{$page['slug']}) and [part](/n/{$big['slug']}).\n";
     $first = $call('create_note', ['title' => 'Research intro', 'collection' => 'research', 'filename' => '01-intro', 'content' => $intro]);
     $asset = $call('upload_asset', ['slug' => $first['slug'], 'data' => $png]);
-    $call('update_note', ['slug' => $page['slug'], 'content' => "<a href=\"http://127.0.0.1:{$tailnet}/n/{$first['slug']}\">intro</a><img src='{$asset['path']}'>"]);
+    // An HTML contents page: a sidebar linking the sub notes in several attribute spellings, and a script string.
+    $sidebar = "<nav><a href = '{$app}{$first['slug']}'>Intro</a> <a HREF={$app}{$big['slug']}>Part</a></nav>";
+    $call('update_note', ['slug' => $page['slug'], 'content' => $sidebar]);
+    $pageTail = "<script>const api = \"{$app}{$first['slug']}\";</script><img src='{$asset['path']}'>";
+    $call('append_note', ['slug' => $page['slug'], 'content' => $pageTail, 'expected_length' => strlen($sidebar)]);
+    $public1 = $call('create_note', ['title' => 'Public research', 'content' => "[intro]({$app}{$first['slug']})", 'visibility' => 'public',
+        'collection' => 'research', 'filename' => '04-public']);
     $private = $call('create_note', ['title' => 'Private collection note', 'content' => 'private', 'collection' => 'private']);
     $loose = $call('create_note', ['title' => 'No collection note', 'content' => 'loose']);
     $stranger = fixture_mcp($tailnet, $other, 'create_note', ['title' => 'Stranger research', 'content' => 'stranger', 'collection' => 'research']);
@@ -155,41 +205,68 @@ try {
     $call('create_share_link', ['collection' => 'Research'], true);
     $call('create_share_link', ['collection' => 'nothing-here'], true);
     $link = $call('create_share_link', ['collection' => 'research', 'ttl_hours' => 2]);
-    check($link['collection'] === 'research' && $link['note_count'] === 3 && $link['status'] === 'active', 'Collection link created.');
+    check($link['collection'] === 'research' && $link['note_count'] === 4 && $link['status'] === 'active', 'Collection link created.');
+    $ownerKey = $key(1, 'research');
+    $index = "/n/c/{$ownerKey}";
     [$status, $headers] = fixture_http($public, parse_url($link['url'], PHP_URL_PATH));
-    check($status === 303 && $headers['location'] === '/n/c/research', 'The link opens on the collection index.');
-    check(str_starts_with($headers['set-cookie'], 'an_cshare_research=') && str_contains($headers['set-cookie'], 'path=/n;')
-        && str_contains(strtolower($headers['set-cookie']), 'httponly'), 'Cookie is HttpOnly, named for the collection, scoped to /n: ' . $headers['set-cookie']);
+    check($status === 303 && $headers['location'] === $index, 'The link opens on the owner-qualified index: ' . ($headers['location'] ?? ''));
+    check(str_starts_with($headers['set-cookie'], "an_cshare_{$ownerKey}=") && str_contains($headers['set-cookie'], 'path=/n;')
+        && str_contains(strtolower($headers['set-cookie']), 'httponly'), 'Cookie is HttpOnly, named by the key, scoped to /n: ' . $headers['set-cookie']);
     $cookieValue = explode('=', explode(';', $headers['set-cookie'])[0], 2)[1];
-    $cookie = ["Cookie: an_cshare_research={$cookieValue}"];
+    $cookie = ["Cookie: an_cshare_{$ownerKey}={$cookieValue}"];
 
     // Index and reading
-    [$status, , $body] = fixture_http($public, '/n/c/research', $cookie);
-    check($status === 200 && str_contains($body, 'Research intro') && str_contains($body, 'Research page') && str_contains($body, 'Bundle part'), 'Index lists the collection.');
+    [$status, , $body] = fixture_http($public, $index, $cookie);
+    check($status === 200 && str_contains($body, 'Research intro') && str_contains($body, 'Research page') && str_contains($body, 'Bundle part')
+        && str_contains($body, 'Public research'), 'Index lists the collection.');
     check(!str_contains($body, 'Stranger research') && !str_contains($body, 'Private collection note'), 'Index lists nothing outside the collection.');
     check(strpos($body, 'Bundle part') < strpos($body, 'Research intro') && strpos($body, 'Research intro') < strpos($body, 'Research page'), 'Index follows filename order.');
+    check(fixture_http($public, '/n/c/research', $cookie)[0] === 404, 'The collection name alone is no index URL.');
     [$status, , $body] = fixture_http($public, '/n/' . $first['slug'], $cookie);
-    check($status === 200 && str_contains($body, 'href="/n/' . $page['slug'] . '"'), 'Absolute app links become public-host links.');
-    check(str_contains($body, 'All notes in research') && str_contains($body, 'Previous · Bundle part') && str_contains($body, 'Next · Research page'), 'Collection navigation on a note.');
+    check($status === 200 && str_contains($body, 'href="' . $pub . $page['slug'] . '"'), 'Absolute app links point at the public host.');
+    check(str_contains($body, 'href="' . $index . '"') && str_contains($body, 'All notes in research') && str_contains($body, 'Previous · Bundle part')
+        && str_contains($body, 'Next · Research page'), 'Collection navigation on a note.');
     check(fixture_http($public, '/n/' . $first['slug'] . '/raw', $cookie)[2] === $intro, 'Raw stays the source.');
     [$status, $headers, $body] = fixture_http($public, '/n/' . $page['slug'], $cookie);
-    check($status === 200 && isset($headers['content-security-policy']) && str_contains($body, 'href="/n/' . $first['slug'] . '"'), 'HTML page served sandboxed, links rewritten.');
+    check($status === 200 && isset($headers['content-security-policy']), 'HTML page served sandboxed.');
+    check(str_contains($body, "href = '{$pub}{$first['slug']}'") && str_contains($body, "HREF={$pub}{$big['slug']}"), 'Sidebar links in every spelling point at the public host: ' . $body);
+    check(str_contains($body, "const api = \"{$app}{$first['slug']}\""), 'Script strings are left alone.');
+    check(fixture_http($public, '/n/' . $page['slug'] . '/raw', $cookie)[2] === $sidebar . $pageTail, 'HTML appends preserve the source.');
     check(fixture_http($public, $asset['path'], $cookie)[2] === base64_decode($png), 'Assets of collection notes load.');
     check(fixture_http($public, '/n/' . $big['slug'], $cookie)[0] === 200, 'Appended note readable.');
+    [$status, $headers, $body] = fixture_http($public, '/n/' . $public1['slug'], $cookie);
+    check($status === 200 && str_contains($body, 'All notes in research') && str_contains($body, 'href="' . $pub . $first['slug'] . '"'), 'A public note in the collection opens in collection mode.');
+    [$status, $headers, $body] = fixture_http($public, '/n/' . $public1['slug']);
+    check($status === 200 && !str_contains($body, 'All notes in research') && str_contains($body, 'href="' . $app . $first['slug'] . '"')
+        && ($headers['vary'] ?? '') === 'Cookie'
+        && ($headers['cache-control'] ?? '') !== 'private, no-store', 'Without the cookie a public note is served as before.');
+    foreach ([$index, '/n/' . $first['slug'], '/n/' . $first['slug'] . '/raw', '/n/' . $first['slug'] . '/download', '/n/' . $first['slug'] . '/pdf',
+              '/n/' . $page['slug'], '/n/' . $page['slug'] . '/raw', '/n/' . $page['slug'] . '/download', $asset['path'], '/n/' . $public1['slug']] as $path) {
+        [$status, $headers] = fixture_http($public, $path, $cookie);
+        check($status === 200 && ($headers['cache-control'] ?? '') === 'private, no-store', "{$path} under a collection link must be private, no-store: " . ($headers['cache-control'] ?? 'none'));
+    }
 
     // Nothing outside the collection
-    foreach (['/n/' . $private['slug'], '/n/' . $loose['slug'], '/n/' . $stranger['slug'], '/n/c/private', '/n/' . $first['slug'] . '/preview'] as $path) {
+    foreach (['/n/' . $private['slug'], '/n/' . $loose['slug'], '/n/' . $stranger['slug'], '/n/c/' . $key(1, 'private'), '/n/' . $first['slug'] . '/preview'] as $path) {
         check(fixture_http($public, $path, $cookie)[0] === 404, "Collection link must not open {$path}.");
     }
-    $renamed = ["Cookie: an_cshare_private={$cookieValue}"];
+    $renamed = ["Cookie: an_cshare_{$key(1, 'private')}={$cookieValue}"];
     check(fixture_http($public, '/n/' . $private['slug'], $renamed)[0] === 404, 'A renamed cookie opens no other collection.');
-    check(fixture_http($public, '/n/c/private', $renamed)[0] === 404, 'A renamed cookie opens no other index.');
+    check(fixture_http($public, '/n/c/' . $key(1, 'private'), $renamed)[0] === 404, 'A renamed cookie opens no other index.');
+    check(fixture_http($public, '/n/' . $stranger['slug'], ["Cookie: an_cshare_{$key(2, 'research')}={$cookieValue}"])[0] === 404, "A renamed cookie opens no other owner's collection.");
     $strangerLink = fixture_mcp($tailnet, $other, 'create_share_link', ['collection' => 'research']);
     [, $headers] = fixture_http($public, parse_url($strangerLink['url'], PHP_URL_PATH));
-    $strangerCookie = ['Cookie: ' . explode(';', $headers['set-cookie'])[0]];
+    check($headers['location'] === '/n/c/' . $key(2, 'research'), "Another owner's same-named collection gets its own index URL.");
+    $strangerPair = explode(';', $headers['set-cookie'])[0];
+    check(str_starts_with($strangerPair, 'an_cshare_' . $key(2, 'research') . '='), "Another owner's same-named collection gets its own cookie.");
+    $strangerCookie = ["Cookie: {$strangerPair}"];
     check(fixture_http($public, '/n/' . $first['slug'], $strangerCookie)[0] === 404, "Another user's same-named collection opens none of the Owner's notes.");
-    [, , $body] = fixture_http($public, '/n/c/research', $strangerCookie);
-    check(str_contains($body, 'Stranger research') && !str_contains($body, 'Research intro'), "Index shows only the link owner's notes.");
+    $both = ["Cookie: an_cshare_{$ownerKey}={$cookieValue}; {$strangerPair}"];
+    [, , $body] = fixture_http($public, $index, $both);
+    check(str_contains($body, 'Research intro') && !str_contains($body, 'Stranger research'), 'Two same-named shares in one browser: the owner index.');
+    [, , $body] = fixture_http($public, '/n/c/' . $key(2, 'research'), $both);
+    check(str_contains($body, 'Stranger research') && !str_contains($body, 'Research intro'), 'Two same-named shares in one browser: the other index.');
+    check(fixture_http($public, '/n/' . $first['slug'], $both)[0] === 200 && fixture_http($public, '/n/' . $stranger['slug'], $both)[0] === 200, 'Both same-named shares open their own notes side by side.');
 
     // No write path, on either host
     foreach ([['/n/' . $first['slug'] . '/edit', '{"content":"x","title":"x"}'], ['/mcp', '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'],
@@ -208,7 +285,7 @@ try {
     $call('update_note', ['slug' => $later['slug'], 'collection' => 'private']);
     check(fixture_http($public, '/n/' . $later['slug'], $cookie)[0] === 404, 'A note moved out drops out at once.');
 
-    // Listing, revocation, expiry
+    // Listing, revocation, expiry, guess budget
     $listed = $call('list_share_links', ['kind' => 'collection']);
     check($listed['count'] === 1 && $listed['links'][0]['collection'] === 'research', 'Collection links are listed.');
     check($call('list_share_links', ['collection' => 'research'])['count'] === 1, 'Collection links filter by collection.');
@@ -218,17 +295,26 @@ try {
     fixture_mcp($tailnet, $other, 'revoke_share_link', ['id' => $link['id']], true);
     check(fixture_http($public, '/n/' . $first['slug'], $cookie)[0] === 200, "Another user cannot revoke the Owner's link.");
     $call('revoke_share_link', ['id' => $link['id']]);
-    foreach (['/n/c/research', '/n/' . $first['slug'], '/n/' . $page['slug'], $asset['path'], '/n/' . $first['slug'] . '/raw'] as $path) {
+    $budget = fn(): int => (int) $pdo->query("SELECT COALESCE(SUM(count), 0) FROM rate_limits WHERE bucket_key LIKE 'share-ip:%'")->fetchColumn();
+    $spent = $budget();
+    foreach ([$index, '/n/' . $first['slug'], '/n/' . $page['slug'], $asset['path'], '/n/' . $first['slug'] . '/raw'] as $path) {
         check(fixture_http($public, $path, $cookie)[0] === 404, "Revocation closes {$path}.");
     }
     check(fixture_http($public, parse_url($link['url'], PHP_URL_PATH))[0] === 404, 'A revoked link no longer opens.');
+    check($budget() === $spent, 'A revoked token costs no guesses: ' . ($budget() - $spent));
     $expiring = $call('create_share_link', ['collection' => 'research']);
     [, $headers] = fixture_http($public, parse_url($expiring['url'], PHP_URL_PATH));
     $expiringCookie = ['Cookie: ' . explode(';', $headers['set-cookie'])[0]];
     check(fixture_http($public, '/n/' . $first['slug'], $expiringCookie)[0] === 200, 'Second link works before expiry.');
     $pdo->prepare('UPDATE share_links SET expires_at = NOW() WHERE id = ?')->execute([$expiring['id']]);
+    $spent = $budget();
     check(fixture_http($public, '/n/' . $first['slug'], $expiringCookie)[0] === 404, 'An expired link closes at once.');
-    check(fixture_http($public, '/n/c/research', $expiringCookie)[0] === 404, 'An expired link closes its index.');
+    check(fixture_http($public, $index, $expiringCookie)[0] === 404, 'An expired link closes its index.');
+    check(fixture_http($public, parse_url($expiring['url'], PHP_URL_PATH))[0] === 404, 'An expired link no longer opens.');
+    check($budget() === $spent, 'An expired token costs no guesses.');
+    $unknown = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+    check(fixture_http($public, '/s/' . $unknown)[0] === 404 && $budget() === $spent + 1, 'An unknown token costs one guess.');
+    check(fixture_http($public, '/n/' . $first['slug'], ["Cookie: an_cshare_{$ownerKey}={$unknown}"])[0] === 404 && $budget() === $spent + 2, 'An unknown cookie costs one guess.');
 
     // Note links are unchanged
     $legacy = $call('create_share_link', ['slug' => $loose['slug']]);
@@ -238,6 +324,38 @@ try {
     check(fixture_http($public, '/n/' . $loose['slug'], $legacyCookie)[0] === 200, 'Note link opens its note.');
     check(fixture_http($public, '/n/' . $first['slug'], $legacyCookie)[0] === 404, 'Note link opens nothing else.');
     check($call('list_share_links')['count'] === 1, 'Note link listed as before.');
+
+    // PDF cache: a rendering is stored only while the row still holds the title and body it came from.
+    require "{$root}/src/bootstrap.php"; // the fixture copy has no .env
+    $_ENV = ['DB_HOST' => '127.0.0.1', 'DB_PORT' => $dbPort, 'DB_DATABASE' => $database, 'DB_USERNAME' => 'root', 'DB_PASSWORD' => ''] + $_ENV;
+    $cached = function (string $slug) use ($pdo): ?string {
+        $stmt = $pdo->prepare('SELECT pdf_cache FROM notes WHERE slug = ?');
+        $stmt->execute([$slug]);
+        return $stmt->fetchColumn() ?: null;
+    };
+    $stale = get_note($loose['slug']);
+    $call('append_note', ['slug' => $loose['slug'], 'content' => ' more']);
+    pdf_cache_store($stale, 'STALE BODY');
+    check($cached($loose['slug']) === null, 'A rendering of an older body is not cached.');
+    $stale = get_note($loose['slug']);
+    $call('update_note', ['slug' => $loose['slug'], 'title' => 'no collection note']);
+    pdf_cache_store($stale, 'STALE TITLE');
+    check($cached($loose['slug']) === null, 'A rendering of an older title (case only) is not cached.');
+    pdf_cache_store(get_note($loose['slug']), 'FRESH');
+    check($cached($loose['slug']) === 'FRESH', 'A rendering of the current row is cached.');
+
+    $minute = intdiv(time(), 60) * 60;
+    $stmt = $pdo->prepare("INSERT INTO rate_limits (bucket_key, window_start, count) VALUES ('share-ip:127.0.0.1', ?, 1001)
+                          ON DUPLICATE KEY UPDATE count = 1001");
+    foreach ([$minute, $minute + 60] as $window) {
+        $stmt->execute([date('Y-m-d H:i:s', $window)]);
+    }
+    check(fixture_http($public, '/s/' . $unknown)[0] === 429, 'Unknown tokens are rate-limited.');
+    $spent = $budget();
+    foreach ([$link, $expiring] as $inactive) {
+        check(fixture_http($public, parse_url($inactive['url'], PHP_URL_PATH))[0] === 404, 'An inactive link returns 404 even after the guess budget is spent.');
+    }
+    check($budget() === $spent, 'Inactive links still cost no guesses.');
 
     echo "collection_share: append_note chunks and retries, collection links scoped to one Owner's collection, read-only, revocable and expiring\n";
 } finally {

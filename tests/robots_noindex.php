@@ -98,7 +98,7 @@ foreach (["$repo/public/index.php", "$repo/src/serve.php"] as $file) {
 }
 $slug = 'AbCdEfGh';
 $paths = array_unique(array_merge($literals, array_map(fn($p) => $p . 'x', $prefixes), [
-    "/n/$slug", "/n/$slug/preview", "/n/c/test", '/n/', '/m/', '/m/mockup/@1/', "/n/$slug/raw", "/n/$slug/download", "/n/$slug/pdf", "/n/$slug/edit",
+    "/n/$slug", "/n/$slug/preview", '/n/c/' . str_repeat('a', 32), '/n/', '/m/', '/m/mockup/@1/', "/n/$slug/raw", "/n/$slug/download", "/n/$slug/pdf", "/n/$slug/edit",
     "/n/$slug/assets/0123456789abcdef0123.png", '/s/' . str_repeat('A', 43), '/s/short', '/admin/user/1', '/no-such-route',
 ]));
 count($literals) >= 20 || $fail('found only ' . count($literals) . ' route literals; did the routing change shape?');
@@ -144,7 +144,8 @@ function fetch(int $port, string $method, string $path): array
 
 $robots = fn(array $h) => array_values(array_map(fn($l) => trim(substr($l, strlen('X-Robots-Tag:'))),
     array_filter($h, fn($l) => stripos($l, 'X-Robots-Tag:') === 0)));
-$flags = ['FEATURE_HTML_NOTES' => 'true', 'FEATURE_ASSETS' => 'true', 'FEATURE_VISIBILITY' => 'true', 'FEATURE_SHARE_LINKS' => 'true', 'PUBLIC_URL' => 'http://127.0.0.1:1'];
+$flags = ['FEATURE_HTML_NOTES' => 'true', 'FEATURE_ASSETS' => 'true', 'FEATURE_VISIBILITY' => 'true', 'FEATURE_SHARE_LINKS' => 'true',
+    'FEATURE_NOTES_LIBRARY' => 'true', 'PUBLIC_URL' => 'http://127.0.0.1:1'];
 
 foreach (['tailnet', 'public'] as $scope) {
     [$proc, $port] = serve($router, ['ROBOTS_NOINDEX' => 'true', 'AGENT_NOTES_SCOPE' => $scope] + $flags);

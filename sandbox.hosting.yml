@@ -20,7 +20,7 @@ environments:
       path: /robots.txt
       statuses: [200]
     deploy:
-      allowed_branches: [main, feat/html-notes-images-visibility, feat/notes-pages-mockups, feat/append-and-collection-share]
+      allowed_branches: [main, feat/html-notes-images-visibility, feat/notes-pages-mockups]
       require_clean: true
       derived_environment:
         APP_SOURCE_REVISION: pushed_commit_sha

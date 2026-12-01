@@ -9,12 +9,11 @@ declare(strict_types=1);
 // and redirects to the clean /n/<slug>. After that the cookie is checked again on every request, so
 // revoking the link or deleting the note ends access at once. Only sha256(token) is stored.
 //
-// A collection link (FEATURE_NOTES_LIBRARY) opens every note its owner has in one collection, as that
-// collection is at request time. Its cookie is named after the collection and scoped to /n, so it reaches
-// /n/c/<collection> (the index) and every /n/<slug>, and is honoured only for a note whose owner and
-// collection match the link.
+// A collection link (FEATURE_NOTES_LIBRARY) opens the notes its owner has in that collection at request
+// time. The owner and collection determine the cookie name and index URL. The cookie is scoped to /n.
 
 const SHARE_COOKIE = 'an_share';
+const SHARE_NO_STORE = 'private, no-store';
 
 /** @return array{0: string, 1: string} [token, sha256 hash] — 256 random bits */
 function new_share_token(): array
@@ -168,8 +167,7 @@ function share_link_by_token(string $token): ?array
 }
 
 /**
- * Token guesses share one per-IP budget per minute: every /s/ request, and every share cookie that
- * fails to check out. A valid cookie costs nothing, so a note with many images never trips it.
+ * Unknown tokens in /s/ and share cookies draw from the same per-IP budget.
  */
 function share_guess(bool $count): bool
 {
@@ -183,16 +181,29 @@ function share_guess(bool $count): bool
     return (int) $stmt->fetchColumn() > $limit;
 }
 
+/** Charge an unknown token and return whether it exceeded the guess budget. */
+function share_miss(string $token): bool
+{
+    if (preg_match('/^[A-Za-z0-9_-]{43}$/D', $token)) {
+        $stmt = db()->prepare('SELECT 1 FROM share_links WHERE token_hash = ?');
+        $stmt->execute([hash('sha256', $token)]);
+        if ($stmt->fetchColumn()) {
+            return false;
+        }
+    }
+    return share_guess(count: true);
+}
+
 /** GET /s/<token> on the public host: swap the token for a cookie, then go to the clean note URL. */
 function share_open(string $token): never
 {
     header('Referrer-Policy: no-referrer');
     header('Cache-Control: no-store');
-    if (share_guess(count: true)) {
+    $link = share_link_by_token($token);
+    if ($link ? share_guess(count: false) : share_miss($token)) {
         header('Retry-After: 60');
         text_response('Too many requests. Try again in a minute.', status: 429);
     }
-    $link = share_link_by_token($token);
     if (!$link) {
         public_not_found();
     }
@@ -207,9 +218,11 @@ function share_open(string $token): never
         $path = mockup_url($link['name'], (int) $link['number']);
         setcookie(MOCKUP_SHARE_COOKIE, $token, share_cookie_path_options($path, (int) $link['expires_ts']));
     } elseif (isset($link['collection'])) {
+        header('Cache-Control: ' . SHARE_NO_STORE);
         share_audit((int) $link['id'], null, 'opened');
-        $path = '/n/c/' . $link['collection'];
-        setcookie(collection_share_cookie($link['collection']), $token, share_cookie_path_options('/n', (int) $link['expires_ts']));
+        $key = collection_share_key((int) $link['collection_user_id'], $link['collection']);
+        $path = '/n/c/' . $key;
+        setcookie(collection_share_cookie($key), $token, share_cookie_path_options('/n', (int) $link['expires_ts']));
     } else {
         share_audit((int) $link['id'], (int) $link['note_id'], 'opened');
         $path = '/n/' . $link['slug'];
@@ -230,7 +243,7 @@ function share_cookie_grants(array $note): ?array
     if (isset($link['note_id']) && (int) $link['note_id'] === (int) $note['id']) {
         return $link;
     }
-    share_guess(count: true);
+    share_miss($token);
     return null;
 }
 
@@ -304,14 +317,19 @@ function mockup_share_grants(string $name, int $number): ?array
     if (isset($link['mockup_version_id']) && $link['name'] === $name && (int) $link['number'] === $number) {
         return $link;
     }
-    share_guess(count: true);
+    share_miss($token);
     return null;
 }
 
-/** One cookie per collection, so links to two collections can be open in one browser. Names are [a-z0-9-]. */
-function collection_share_cookie(string $collection): string
+/** Key for the cookie and index URL. The cookie token still authorizes access. */
+function collection_share_key(int $userId, string $collection): string
 {
-    return 'an_cshare_' . $collection;
+    return substr(hash('sha256', "collection-share\0{$userId}\0{$collection}"), 0, 32);
+}
+
+function collection_share_cookie(string $key): string
+{
+    return 'an_cshare_' . $key;
 }
 
 /** @return array{0: ?array, 1: ?string} [link with its one-time 'url', error] */
@@ -351,18 +369,18 @@ function revoke_collection_share_link(int $userId, int $id): bool
     return true;
 }
 
-/** The live collection link this request's cookie for $collection carries, if any. Checked on every request. */
-function collection_share_link(string $collection): ?array
+/** The live collection link this request's cookie for $key carries, if any. Checked on every request. */
+function collection_share_link(string $key): ?array
 {
-    $token = $_COOKIE[collection_share_cookie($collection)] ?? '';
+    $token = $_COOKIE[collection_share_cookie($key)] ?? '';
     if (!is_string($token) || $token === '' || share_guess(count: false)) {
         return null;
     }
     $link = share_link_by_token($token);
-    if (isset($link['collection']) && $link['collection'] === $collection) {
+    if (isset($link['collection']) && hash_equals(collection_share_key((int) $link['collection_user_id'], $link['collection']), $key)) {
         return $link;
     }
-    share_guess(count: true);
+    share_miss($token);
     return null;
 }
 
@@ -372,33 +390,57 @@ function collection_share_grants(array $note): ?array
     if (!feature(Feature::NotesLibrary) || !is_string($note['collection'] ?? null)) {
         return null;
     }
-    $link = collection_share_link($note['collection']);
-    return $link && (int) $link['collection_user_id'] === (int) $note['user_id'] ? $link : null;
+    $link = collection_share_link(collection_share_key((int) $note['user_id'], $note['collection']));
+    return $link && (int) $link['collection_user_id'] === (int) $note['user_id'] && $link['collection'] === $note['collection'] ? $link : null;
 }
 
-/** GET /n/c/<collection> on the public host: the index a collection link opens on. */
-function collection_share_index(string $collection): never
+/** GET /n/c/<key> on the public host: the index a collection link opens on. */
+function collection_share_index(string $key): never
 {
-    $link = collection_share_link($collection);
+    $link = collection_share_link($key);
     if (!$link) {
         public_not_found();
     }
     $stmt = db()->prepare('SELECT slug, title, format, size_bytes, updated_at FROM notes
                            WHERE user_id = ? AND collection = ? ORDER BY filename, slug');
-    $stmt->execute([$link['collection_user_id'], $collection]);
+    $stmt->execute([$link['collection_user_id'], $link['collection']]);
     $notes = $stmt->fetchAll();
-    header('Cache-Control: private, no-store');
+    header('Cache-Control: ' . SHARE_NO_STORE);
     header('X-Robots-Tag: ' . robots_tag());
-    echo view('share_collection', ['collection' => $collection, 'notes' => $notes]);
+    echo view('share_collection', ['collection' => $link['collection'], 'notes' => $notes]);
     exit;
 }
 
-/**
- * Under a collection link, note links written as the app's own URLs (APP_URL/n/...) in href/src
- * attributes become root-relative, so they resolve on the public host, where the cookie applies.
- */
-function share_relative_links(string $html): string
+/** Rewrite app note URLs in href and src attributes to the public host, where the cookie applies. */
+function share_public_links(string $html): string
 {
-    $base = app_url('/n/');
-    return str_replace(['="' . $base, "='" . $base], ['="/n/', "='/n/"], $html);
+    $public = public_url();
+    if ($public === null) {
+        return $html;
+    }
+    // Match whole tags and quoted attribute values before looking for links.
+    $tags = <<<'REGEX'
+~<!--.*?(?:-->|\z)|<![^>]*>|<plaintext(?=[\s/>]).*\z|
+(?<start><(?:(?<raw>script|style|textarea|title|xmp|iframe|noembed|noframes|noscript)|[a-z][^\s"'<>/=]*))
+(?=[\s/>])(?<attrs>(?:[^"'<>]++|"[^"]*"|'[^']*')*)>
+(?<body>(?(raw).*?(?:</\k<raw>(?=[\s/>])[^>]*>|\z)))
+~isx
+REGEX;
+    $attributes = <<<'REGEX'
+~(\s+)([^\s"'<>/=]+)(?:(\s*=\s*)("[^"]*"|'[^']*'|[^\s>]+))?~
+REGEX;
+    $url = '~^([\'"]?)\s*' . preg_quote(app_url('/n/'), '~') . '~i';
+    return preg_replace_callback($tags, static function (array $tag) use ($attributes, $url, $public): string {
+        if (!isset($tag['attrs'])) {
+            return $tag[0];
+        }
+        $attrs = preg_replace_callback($attributes, static function (array $attr) use ($url, $public): string {
+            if (!isset($attr[4]) || !in_array(strtolower($attr[2]), ['href', 'src'], true)) {
+                return $attr[0];
+            }
+            $value = preg_replace_callback($url, fn($m) => $m[1] . $public . '/n/', $attr[4]);
+            return $attr[1] . $attr[2] . $attr[3] . ($value ?? $attr[4]);
+        }, $tag['attrs']);
+        return $tag['start'] . ($attrs ?? $tag['attrs']) . '>' . $tag['body'];
+    }, $html) ?? $html;
 }

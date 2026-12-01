@@ -30,9 +30,7 @@ function note_pdf(array $note): never
         $pdf = generate_pdf($note, with_url: false);
     } elseif (!$pdf) {
         $pdf = generate_pdf($note);
-        // updated_at = updated_at: a cache write is not an edit
-        db()->prepare("UPDATE notes SET pdf_cache = ?, updated_at = updated_at WHERE id = ?{$match}")
-            ->execute([$pdf, ...$key]);
+        pdf_cache_store($note, $pdf, $match, $key);
     }
 
     header('Content-Type: application/pdf');
@@ -40,6 +38,17 @@ function note_pdf(array $note): never
     header('X-Robots-Tag: ' . robots_tag());
     echo $pdf;
     exit;
+}
+
+/**
+ * Store the PDF only if the title, body and date still match the rendered revision.
+ * Preserve the edit timestamp when writing the cache.
+ */
+function pdf_cache_store(array $note, string $pdf, string $match = '', ?array $key = null): void
+{
+    db()->prepare("UPDATE notes SET pdf_cache = ?, updated_at = updated_at WHERE id = ?{$match}
+                   AND updated_at = ? AND BINARY title = BINARY ? AND SHA2(content, 256) = ?")
+        ->execute([$pdf, ...($key ?? [$note['id']]), $note['updated_at'], $note['title'], hash('sha256', $note['content'])]);
 }
 
 function generate_pdf(array $note, bool $with_url = true): string

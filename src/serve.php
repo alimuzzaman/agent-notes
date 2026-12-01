@@ -14,7 +14,7 @@ const HTML_NOTE_SANDBOX = 'allow-scripts allow-popups allow-popups-to-escape-san
  * allow-top-navigation, no allow-modals. tests/html_note_headers.php pins the list.
  * @return list<string>
  */
-function html_note_headers(): array
+function html_note_headers(bool $collection = false): array
 {
     return [
         'Content-Type: text/html; charset=utf-8',
@@ -22,7 +22,7 @@ function html_note_headers(): array
         'X-Content-Type-Options: nosniff',
         'Referrer-Policy: no-referrer',
         'X-Robots-Tag: ' . robots_tag(),
-        'Cache-Control: private, no-cache',
+        'Cache-Control: ' . ($collection ? SHARE_NO_STORE : 'private, no-cache'),
     ];
 }
 
@@ -34,7 +34,7 @@ function serve_note(array $note, string $mode, ?array $share = null): never
         share_audit((int) $share['id'], (int) $note['id'], 'viewed');
     }
     $library = feature(Feature::NotesLibrary) && request_scope() === Scope::Full;
-    $collection = isset($share['collection']); // opened through a collection link
+    $collection = isset($share['collection']);
     if (note_format($note) === NoteFormat::Html) {
         if ($library && $mode === '') {
             library_headers();
@@ -44,7 +44,7 @@ function serve_note(array $note, string $mode, ?array $share = null): never
             echo view('library_preview', compact('title', 'nav', 'frame'));
             exit;
         }
-        foreach (html_note_headers() as $h) {
+        foreach (html_note_headers($collection) as $h) {
             header($h);
         }
         if ($mode === '/raw') {
@@ -58,9 +58,12 @@ function serve_note(array $note, string $mode, ?array $share = null): never
             text_response("PDF export is available for markdown notes only.\n", status: 404);
         }
         count_note_view($note);
-        text_response($collection ? share_relative_links($note['content']) : $note['content'], 'text/html; charset=utf-8');
+        text_response($collection ? share_public_links($note['content']) : $note['content'], 'text/html; charset=utf-8');
     }
 
+    if ($collection) {
+        header('Cache-Control: ' . SHARE_NO_STORE);
+    }
     if ($mode === '/raw' || ($mode === '' && wants_markdown())) {
         text_response($note['content'], 'text/markdown; charset=utf-8');
     }
@@ -74,8 +77,9 @@ function serve_note(array $note, string $mode, ?array $share = null): never
     $note['views'] += count_note_view($note);
     http_response_code(200);
     $html = markdown_to_html($note['content']);
-    $nav = $collection ? [['/n/c/' . $share['collection'], 'All notes in ' . $share['collection']], ...collection_neighbors($note)] : [];
-    echo view('note', ['note' => $note, 'html' => $collection ? share_relative_links($html) : $html, 'library' => $library, 'share_nav' => $nav]);
+    $index = $collection ? '/n/c/' . collection_share_key((int) $share['collection_user_id'], $share['collection']) : '';
+    $nav = $collection ? [[$index, 'All notes in ' . $share['collection']], ...collection_neighbors($note)] : [];
+    echo view('note', ['note' => $note, 'html' => $collection ? share_public_links($html) : $html, 'library' => $library, 'share_nav' => $nav]);
     exit;
 }
 
@@ -117,15 +121,26 @@ function public_scope_handle(string $path, string $method, string $rawPath): nev
     if (feature(Feature::NotesLibrary) && feature(Feature::ShareLinks) && str_starts_with($rawPath, '/m/')) {
         mockup_render($rawPath, public: true);
     }
-    if (feature(Feature::NotesLibrary) && feature(Feature::ShareLinks) && preg_match('#^/n/c/([a-z0-9][a-z0-9-]{0,119})$#D', $path, $m)) {
+    if (feature(Feature::NotesLibrary) && feature(Feature::ShareLinks) && preg_match('#^/n/c/([0-9a-f]{32})$#D', $path, $m)) {
         collection_share_index($m[1]);
     }
     if (preg_match('#^/n/([A-Za-z0-9-]+)(?:(/raw|/download|/pdf)|/assets/([^/]+))?$#', $path, $m)) {
         $note = get_note($m[1]);
         $share = null;
-        if ($note && note_visibility($note) !== Visibility::Public) {
-            $share = feature(Feature::ShareLinks) ? (share_cookie_grants($note) ?? collection_share_grants($note)) : null;
-            $note = $share ? $note : null;
+        if ($note) {
+            $public = note_visibility($note) === Visibility::Public;
+            if (feature(Feature::ShareLinks)) {
+                if ($public && isset($note['collection'])) {
+                    header('Vary: Cookie');
+                }
+                $share = collection_share_grants($note);
+                if (!$public) {
+                    $share ??= share_cookie_grants($note);
+                }
+            }
+            if (!$public && !$share) {
+                public_not_found();
+            }
         }
         if ($note && ($m[3] ?? '') !== '') {
             serve_asset($note, $m[3], public: $share === null);

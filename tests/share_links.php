@@ -43,14 +43,39 @@ isset($o['domain']) && $fail('cookie has a Domain attribute (must be host-only)'
 $o['expires'] <= $now + 12 * 3600 + 5 || $fail('cookie outlives SHARE_COOKIE_TTL_HOURS (12h default)');
 share_cookie_options('AbCd1234', $now + 600)['expires'] <= $now + 600 || $fail('cookie outlives its link');
 
-// Collection links: absolute app note links in attributes become public-host paths; nothing else changes.
+// Collection links: href/src attributes pointing at app note URLs move to the public host; scripts, other
+// attributes and text stay as written.
 $_ENV['APP_URL'] = 'https://notes.example.test';
-share_relative_links('<a href="https://notes.example.test/n/Ab1">x</a><img src=\'https://notes.example.test/n/Ab1/assets/f.png\'>')
-    === '<a href="/n/Ab1">x</a><img src=\'/n/Ab1/assets/f.png\'>' || $fail('collection links: app note URLs not made relative');
-share_relative_links('<a href="https://notes.example.test/dashboard">https://notes.example.test/n/Ab1</a>')
-    === '<a href="https://notes.example.test/dashboard">https://notes.example.test/n/Ab1</a>' || $fail('collection links: rewrote more than note link attributes');
-collection_share_cookie('xspeed-research') === 'an_cshare_xspeed-research' || $fail('collection cookie name changed');
-unset($_ENV['APP_URL']);
+$_ENV['PUBLIC_URL'] = 'https://share.example.test';
+$rewrites = [
+    '<a href="https://notes.example.test/n/Ab1">x</a>' => '<a href="https://share.example.test/n/Ab1">x</a>',
+    "<img src='https://notes.example.test/n/Ab1/assets/f.png'>" => "<img src='https://share.example.test/n/Ab1/assets/f.png'>",
+    '<a class="s" HREF = " https://notes.example.test/n/Ab1">' => '<a class="s" HREF = "https://share.example.test/n/Ab1">',
+    "<a\nhref=https://notes.example.test/n/Ab1>" => "<a\nhref=https://share.example.test/n/Ab1>",
+    '<a href="https://notes.example.test/dashboard">https://notes.example.test/n/Ab1</a>' => '<a href="https://notes.example.test/dashboard">https://notes.example.test/n/Ab1</a>',
+    '<a data-href="https://notes.example.test/n/Ab1" srcset="https://notes.example.test/n/Ab1">' => '<a data-href="https://notes.example.test/n/Ab1" srcset="https://notes.example.test/n/Ab1">',
+    '<script>const u = " href=https://notes.example.test/n/Ab1"; el.src="https://notes.example.test/n/Ab1";</script><a href="https://notes.example.test/n/C">'
+        => '<script>const u = " href=https://notes.example.test/n/Ab1"; el.src="https://notes.example.test/n/Ab1";</script><a href="https://share.example.test/n/C">',
+    '<a onclick="let link = \' href=https://notes.example.test/n/Ab1\'" href="https://notes.example.test/n/C">'
+        => '<a onclick="let link = \' href=https://notes.example.test/n/Ab1\'" href="https://share.example.test/n/C">',
+    '<!-- <a href="https://notes.example.test/n/Ab1"> --> text href=https://notes.example.test/n/Ab1'
+        => '<!-- <a href="https://notes.example.test/n/Ab1"> --> text href=https://notes.example.test/n/Ab1',
+    '<script src="https://notes.example.test/n/Ab1">let tag = \'<a href="https://notes.example.test/n/C">\';</script>'
+        => '<script src="https://share.example.test/n/Ab1">let tag = \'<a href="https://notes.example.test/n/C">\';</script>',
+    '<textarea><a href="https://notes.example.test/n/Ab1"></textarea><a href="https://notes.example.test/n/C">'
+        => '<textarea><a href="https://notes.example.test/n/Ab1"></textarea><a href="https://share.example.test/n/C">',
+];
+foreach ($rewrites as $in => $want) {
+    ($got = share_public_links($in)) === $want || $fail("collection links: rewrote " . json_encode($in) . ' to ' . json_encode($got));
+}
+// The key names the cookie and the index: owner-qualified, opaque, stable.
+$key = collection_share_key(1, 'research');
+preg_match('/^[0-9a-f]{32}$/D', $key) || $fail('collection key is not 32 hex characters');
+$key === collection_share_key(1, 'research') || $fail('collection key is not stable');
+$key !== collection_share_key(2, 'research') || $fail('two owners share a collection key');
+str_contains($key, 'research') && $fail('collection key carries the name');
+collection_share_cookie($key) === 'an_cshare_' . $key || $fail('collection cookie name changed');
+unset($_ENV['APP_URL'], $_ENV['PUBLIC_URL']);
 
 echo $failed === 0 ? "share_links: 256-bit tokens, hash-only storage, bounded TTL, path-scoped cookie\n" : "share_links: $failed failing\n";
 exit($failed === 0 ? 0 : 1);

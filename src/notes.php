@@ -188,10 +188,8 @@ function update_note(int $userId, string $slug, ?string $title, ?string $content
 const NOTE_APPEND_MAX_BYTES = 65536;
 
 /**
- * Appends $chunk to the end of one of the user's notes, in one conditional UPDATE, so concurrent appends
- * never interleave or overshoot NOTE_MAX_BYTES. With $expectedLength (the note's size_bytes before this
- * chunk) the append happens only at that length; a retry of a chunk that already landed is reported as
- * applied instead of being added twice.
+ * Appends a chunk under a row lock. With $expectedLength, the chunk must start at that byte offset.
+ * If the previous append already wrote the chunk at that offset and it still ends the note, report the retry.
  * @return array{0: ?array, 1: ?string, 2: bool} [note, error, already applied]
  */
 function append_note(int $userId, string $slug, string $chunk, ?int $expectedLength = null, ?string $tokenName = null): array
@@ -204,38 +202,41 @@ function append_note(int $userId, string $slug, string $chunk, ?int $expectedLen
         return [null, "content is {$size} bytes; one append takes at most " . NOTE_APPEND_MAX_BYTES . ' bytes (64 KB)', false];
     }
     $max = (int) env('NOTE_MAX_BYTES', '1048576');
-    $set = 'content = CONCAT(content, ?), size_bytes = size_bytes + ?, pdf_cache = NULL';
-    $params = [$chunk, $size];
-    if (feature(Feature::NotesLibrary) && $tokenName !== null) {
-        $set .= ', token_name = ?';
-        $params[] = $tokenName;
+    $pdo = db();
+    $pdo->beginTransaction();
+    try {
+        $stmt = $pdo->prepare('SELECT id, size_bytes FROM notes WHERE slug = ? AND user_id = ? FOR UPDATE');
+        $stmt->execute([$slug, $userId]);
+        $row = $stmt->fetch();
+        $now = $row ? (int) $row['size_bytes'] : 0;
+        [$apply, $error] = match (true) {
+            !$row => [false, "note '{$slug}' not found"],
+            $expectedLength !== null && $now !== $expectedLength => [false, null],
+            $now + $size > $max => [false, "appending {$size} bytes would make the note " . ($now + $size) . " bytes; the maximum is {$max} bytes"],
+            default => [true, null],
+        };
+        if ($apply) {
+            $set = 'content = CONCAT(content, ?), size_bytes = size_bytes + ?, pdf_cache = NULL';
+            $params = [$chunk, $size];
+            if (feature(Feature::NotesLibrary) && $tokenName !== null) {
+                $set .= ', token_name = ?';
+                $params[] = $tokenName;
+            }
+            $pdo->prepare("UPDATE notes SET {$set} WHERE id = ?")->execute([...$params, $row['id']]);
+        }
+        $note = $row && $error === null ? get_note($slug, $userId) : null;
+        $already = !$apply && $note && $now === $expectedLength + $size && str_ends_with($note['content'], $chunk);
+        if (!$apply && !$already && $error === null) {
+            $error = "note is {$now} bytes, not expected_length {$expectedLength}; nothing appended. Use get_note to see where it ends.";
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
     }
-    $sql = "UPDATE notes SET {$set} WHERE slug = ? AND user_id = ? AND size_bytes + ? <= ?";
-    array_push($params, $slug, $userId, $size, $max);
-    if ($expectedLength !== null) {
-        $sql .= ' AND size_bytes = ?';
-        $params[] = $expectedLength;
-    }
-    $stmt = db()->prepare($sql);
-    $stmt->execute($params);
-    $note = get_note($slug, $userId);
-    if (!$note) {
-        return [null, "note '{$slug}' not found", false];
-    }
-    if ($stmt->rowCount() > 0) {
-        return [$note, null, false];
-    }
-    $now = (int) $note['size_bytes'];
-    if ($expectedLength !== null && $now === $expectedLength + $size && str_ends_with($note['content'], $chunk)) {
-        return [$note, null, true];
-    }
-    if ($expectedLength !== null && $now !== $expectedLength) {
-        return [null, "note is {$now} bytes, not expected_length {$expectedLength}; nothing appended. Use get_note to see where it ends.", false];
-    }
-    if ($now + $size > $max) {
-        return [null, "appending {$size} bytes would make the note " . ($now + $size) . " bytes; the maximum is {$max} bytes", false];
-    }
-    return [null, 'nothing appended; try again', false];
+    return [$error === null ? $note : null, $error, $already];
 }
 
 function list_notes(int $userId, int $limit = 50, int $offset = 0): array
