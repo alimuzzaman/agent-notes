@@ -78,7 +78,7 @@ function serve_note(array $note, string $mode, ?array $share = null): never
     http_response_code(200);
     $html = markdown_to_html($note['content']);
     $index = $collection ? '/n/c/' . collection_share_key((int) $share['collection_user_id'], $share['collection']) : '';
-    $nav = $collection ? [[$index, 'All notes in ' . $share['collection']], ...collection_neighbors($note)] : [];
+    $nav = $collection ? [[$index, 'All notes in ' . $share['collection']], ...collection_neighbors($note, (int) $share['id'])] : [];
     echo view('note', ['note' => $note, 'html' => $collection ? share_public_links($html) : $html, 'library' => $library, 'share_nav' => $nav]);
     exit;
 }

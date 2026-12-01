@@ -327,7 +327,17 @@ try {
 
     // PDF cache: a rendering is stored only while the row still holds the title and body it came from.
     require "{$root}/src/bootstrap.php"; // the fixture copy has no .env
-    $_ENV = ['DB_HOST' => '127.0.0.1', 'DB_PORT' => $dbPort, 'DB_DATABASE' => $database, 'DB_USERNAME' => 'root', 'DB_PASSWORD' => ''] + $_ENV;
+    $_ENV = [
+        'DB_HOST' => '127.0.0.1', 'DB_PORT' => $dbPort, 'DB_DATABASE' => $database, 'DB_USERNAME' => 'root', 'DB_PASSWORD' => '',
+        'FEATURE_NOTES_LIBRARY' => 'true', 'FEATURE_VISIBILITY' => 'true', 'FEATURE_HTML_NOTES' => 'true',
+    ] + $_ENV;
+    $call('create_note', ['title' => 'Added after revocation', 'content' => 'private', 'collection' => 'research', 'filename' => '01-a']);
+    $firstRow = get_note($first['slug']);
+    check(collection_share_notes((int) $link['id']) === null, 'An in-flight index cannot read membership after revocation.');
+    check(collection_neighbors($firstRow, (int) $link['id']) === [], 'An in-flight note cannot read neighboring titles after revocation.');
+    check(collection_share_notes((int) $expiring['id']) === null, 'An in-flight index cannot read membership after expiry.');
+    check(collection_neighbors($firstRow, (int) $expiring['id']) === [], 'An in-flight note cannot read neighboring titles after expiry.');
+    check(collection_neighbors($firstRow) !== [], 'The signed-in collection navigation still works.');
     $cached = function (string $slug) use ($pdo): ?string {
         $stmt = $pdo->prepare('SELECT pdf_cache FROM notes WHERE slug = ?');
         $stmt->execute([$slug]);

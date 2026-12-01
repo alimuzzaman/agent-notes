@@ -118,14 +118,23 @@ function note_library_nav(array $note, ?array $viewer): array
 }
 
 /** Links to the previous and next note in $note's collection (same owner), in filename order. */
-function collection_neighbors(array $note): array
+function collection_neighbors(array $note, ?int $shareId = null): array
 {
+    $grant = $shareId === null ? '' : 'AND EXISTS (
+        SELECT 1 FROM share_links l WHERE l.id = ? AND l.collection_user_id = notes.user_id AND l.collection = notes.collection
+            AND l.revoked_at IS NULL AND l.expires_at > NOW()
+    )';
+    $args = [$note['user_id'], $note['collection'], $note['filename'], $note['slug']];
+    if ($shareId !== null) {
+        $args[] = $shareId;
+    }
     $nav = [];
     foreach (['<' => 'Previous', '>' => 'Next'] as $operator => $label) {
         $order = $operator === '<' ? 'DESC' : 'ASC';
         $stmt = db()->prepare("SELECT slug, title FROM notes WHERE user_id = ? AND collection = ?
-                               AND (filename, slug) {$operator} (?, ?) ORDER BY filename {$order}, slug {$order} LIMIT 1");
-        $stmt->execute([$note['user_id'], $note['collection'], $note['filename'], $note['slug']]);
+                               AND (filename, slug) {$operator} (?, ?) {$grant}
+                               ORDER BY filename {$order}, slug {$order} LIMIT 1");
+        $stmt->execute($args);
         if ($neighbor = $stmt->fetch()) {
             $nav[] = ['/n/' . $neighbor['slug'], $label . ' · ' . $neighbor['title']];
         }

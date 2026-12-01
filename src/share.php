@@ -394,17 +394,25 @@ function collection_share_grants(array $note): ?array
     return $link && (int) $link['collection_user_id'] === (int) $note['user_id'] && $link['collection'] === $note['collection'] ? $link : null;
 }
 
+function collection_share_notes(int $linkId): ?array
+{
+    $stmt = db()->prepare('SELECT n.slug, n.title, n.format, n.size_bytes, n.updated_at
+                           FROM share_links l LEFT JOIN notes n ON n.user_id = l.collection_user_id AND n.collection = l.collection
+                           WHERE l.id = ? AND l.collection IS NOT NULL AND l.collection_user_id IS NOT NULL
+                             AND l.revoked_at IS NULL AND l.expires_at > NOW()
+                           ORDER BY n.filename, n.slug');
+    $stmt->execute([$linkId]);
+    $rows = $stmt->fetchAll();
+    return $rows === [] ? null : ($rows[0]['slug'] === null ? [] : $rows);
+}
+
 /** GET /n/c/<key> on the public host: the index a collection link opens on. */
 function collection_share_index(string $key): never
 {
     $link = collection_share_link($key);
-    if (!$link) {
+    if (!$link || ($notes = collection_share_notes((int) $link['id'])) === null) {
         public_not_found();
     }
-    $stmt = db()->prepare('SELECT slug, title, format, size_bytes, updated_at FROM notes
-                           WHERE user_id = ? AND collection = ? ORDER BY filename, slug');
-    $stmt->execute([$link['collection_user_id'], $link['collection']]);
-    $notes = $stmt->fetchAll();
     header('Cache-Control: ' . SHARE_NO_STORE);
     header('X-Robots-Tag: ' . robots_tag());
     echo view('share_collection', ['collection' => $link['collection'], 'notes' => $notes]);
