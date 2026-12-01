@@ -152,6 +152,20 @@ function mcp_feature_tools(array $tools): array
         $byName['create_note']['inputSchema']['properties']['kind']['description'] = 'Defaults to note when neither kind nor format is supplied.';
         $byName['update_note']['inputSchema']['properties']['collection']['description'] = 'Omit to keep the collection. Pass null to clear it.';
         $byName['get_note']['description'] = 'Get a note or page with its content.';
+        $maxNote = (int) env('NOTE_MAX_BYTES', '1048576');
+        $byName['append_note'] = [
+            'name' => 'append_note',
+            'description' => 'Add text to the end of one of your notes or pages, up to ' . NOTE_APPEND_MAX_BYTES . " bytes per call; the whole note stays within {$maxNote} bytes. For a body too large for one call, create_note with the first chunk, then append_note each next chunk in order. Pass expected_length (size_bytes from the previous result) so a retried chunk is not added twice.",
+            'inputSchema' => [
+                'type' => 'object',
+                'properties' => [
+                    'slug' => $slug,
+                    'content' => ['type' => 'string', 'description' => 'The chunk to append, as-is (no separator is added). Up to ' . NOTE_APPEND_MAX_BYTES . ' bytes.'],
+                    'expected_length' => ['type' => 'integer', 'minimum' => 0, 'description' => 'Optional: the size_bytes the note must have before this chunk. When it differs, nothing is appended, unless this exact chunk already ends the note at that length (a retry), which is reported as applied.'],
+                ],
+                'required' => ['slug', 'content'],
+            ],
+        ];
         $byName['list_notes']['inputSchema']['properties']['query'] = ['type' => 'string'];
         if (isset($byName['upload_asset'])) {
             $byName['upload_asset']['description'] .= ' For a mockup, pass name, path and base64 data to stage a file.';
@@ -161,13 +175,17 @@ function mcp_feature_tools(array $tools): array
             ];
         }
         if (isset($byName['create_share_link'])) {
-            $byName['create_share_link']['description'] .= ' Pass name instead of slug to share one mockup version. The default is the current version.';
+            $byName['create_share_link']['description'] .= ' Pass name instead of slug to share one mockup version. The default is the current version.'
+                . ' Pass collection instead of slug to share every note and page in one of your collections, read-only: the link opens an index of the collection, each note in it and their images. Notes added to the collection later are included; notes moved out or deleted drop out at once.';
             $byName['create_share_link']['inputSchema']['required'] = [];
             $byName['create_share_link']['inputSchema']['properties'] += [
                 'name' => ['type' => 'string'], 'version' => ['type' => 'integer', 'minimum' => 1],
+                'collection' => ['type' => 'string', 'pattern' => $collection['pattern'], 'description' => 'One of your collections, instead of slug or name.'],
             ];
+            $byName['list_share_links']['description'] .= ' Pass kind "mockup" or "collection" (or name or collection) to list those links instead of note links.';
             $byName['list_share_links']['inputSchema']['properties'] += [
-                'name' => ['type' => 'string'], 'kind' => ['type' => 'string', 'enum' => ['mockup']],
+                'name' => ['type' => 'string'], 'kind' => ['type' => 'string', 'enum' => ['mockup', 'collection']],
+                'collection' => ['type' => 'string', 'pattern' => $collection['pattern']],
             ];
         }
         return [...array_values($byName), ...mcp_mockup_tools()];
@@ -393,6 +411,9 @@ function mcp_tool_call(mixed $id, string $tool, array $args, int $userId, ?int $
             mcp_tool_result($id, ['message' => "Note '{$args['slug']}' deleted. Its URL no longer works."]);
 
         default:
+            if (feature(Feature::NotesLibrary) && $tool === 'append_note') {
+                mcp_append_note($id, $args, $userId, $tokenName);
+            }
             if (feature(Feature::NotesLibrary)
                 && (in_array($tool, array_column(mcp_mockup_tools(), 'name'), true)
                     || ($tool === 'upload_asset' && feature(Feature::Assets) && array_key_exists('name', $args)))) {
@@ -407,6 +428,26 @@ function mcp_tool_call(mixed $id, string $tool, array $args, int $userId, ?int $
             }
             mcp_feature_tool_call($id, $tool, $args, $userId);
     }
+}
+
+function mcp_append_note(mixed $id, array $args, int $userId, ?string $tokenName): never
+{
+    if (empty($args['slug']) || !is_string($args['slug']) || !is_string($args['content'] ?? null)) {
+        mcp_tool_result($id, ['error' => 'slug and content are required strings'], true);
+    }
+    $expected = $args['expected_length'] ?? null;
+    if ($expected !== null && (!is_int($expected) || $expected < 0)) {
+        mcp_tool_result($id, ['error' => 'expected_length must be a non-negative integer'], true);
+    }
+    [$note, $error, $already] = append_note($userId, $args['slug'], $args['content'], $expected, $tokenName);
+    if ($error) {
+        mcp_tool_result($id, ['error' => $error], true);
+    }
+    mcp_tool_result($id, [
+        'message' => $already ? 'This chunk was already appended; nothing changed.' : 'Chunk appended. The URL is unchanged.',
+        'appended' => !$already,
+        ...note_summary($note),
+    ]);
 }
 
 function mcp_note_filters(array $args): array
@@ -473,7 +514,15 @@ function mcp_feature_tool_call(mixed $id, string $tool, array $args, int $userId
                 if ($ttl !== null && !is_int($ttl)) {
                     mcp_tool_result($id, ['error' => 'ttl_hours must be an integer'], true);
                 }
-                if (feature(Feature::NotesLibrary) && array_key_exists('name', $args)) {
+                if (feature(Feature::NotesLibrary) && array_key_exists('collection', $args)) {
+                    if (array_key_exists('slug', $args) || array_key_exists('name', $args)) {
+                        mcp_tool_result($id, ['error' => 'Pass one of slug, name or collection.'], true);
+                    }
+                    if (!is_string($args['collection']) || !valid_library_name($args['collection'])) {
+                        mcp_tool_result($id, ['error' => 'collection must be a lowercase name with letters, digits or hyphens.'], true);
+                    }
+                    [$link, $error] = create_collection_share_link($userId, $args['collection'], $ttl);
+                } elseif (feature(Feature::NotesLibrary) && array_key_exists('name', $args)) {
                     try {
                         if (array_key_exists('slug', $args)) {
                             throw new DomainException('Pass name or slug.');
@@ -493,6 +542,15 @@ function mcp_feature_tool_call(mixed $id, string $tool, array $args, int $userId
                 }
                 mcp_tool_result($id, ['message' => 'Share link created. This is the only time its URL is shown; send it only to the person it is for.'] + $link);
             case 'list_share_links':
+                if (feature(Feature::NotesLibrary) && (array_key_exists('collection', $args) || ($args['kind'] ?? null) === 'collection')) {
+                    $collection = $args['collection'] ?? null;
+                    if (array_key_exists('slug', $args) || array_key_exists('name', $args)
+                        || ($collection !== null && (!is_string($collection) || !valid_library_name($collection)))) {
+                        mcp_tool_result($id, ['error' => 'Pass collection alone, as a lowercase name.'], true);
+                    }
+                    $links = share_links_for($userId, $collection, collections: true);
+                    mcp_tool_result($id, ['count' => count($links), 'links' => $links]);
+                }
                 if (feature(Feature::NotesLibrary) && (array_key_exists('name', $args) || ($args['kind'] ?? null) === 'mockup')) {
                     try {
                         if (array_key_exists('slug', $args)) {

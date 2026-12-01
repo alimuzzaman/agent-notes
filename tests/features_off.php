@@ -79,6 +79,14 @@ $set(['FEATURE_NOTES_LIBRARY', 'FEATURE_VISIBILITY']);
 !isset($tools()['create_mockup']) || $fail('library needs HTML support');
 $set(['FEATURE_NOTES_LIBRARY', 'FEATURE_VISIBILITY', 'FEATURE_HTML_NOTES']);
 isset($tools()['create_mockup']) || $fail('library flag: missing mockup tools');
+isset($tools()['append_note']) || $fail('library flag: missing append_note');
+isset($tools()['create_share_link']) && $fail('collection share links need FEATURE_SHARE_LINKS');
+$set(['FEATURE_NOTES_LIBRARY', 'FEATURE_VISIBILITY', 'FEATURE_HTML_NOTES', 'FEATURE_SHARE_LINKS']);
+in_array('collection', $props($tools(), 'create_share_link'), true) || $fail('library + share flags: create_share_link lacks collection');
+$set(['FEATURE_VISIBILITY', 'FEATURE_HTML_NOTES', 'FEATURE_SHARE_LINKS']);
+isset($tools()['append_note']) && $fail('append_note must stay off without the library');
+in_array('collection', $props($tools(), 'create_share_link'), true) && $fail('collection share links must stay off without the library');
+$set(['FEATURE_NOTES_LIBRARY', 'FEATURE_VISIBILITY', 'FEATURE_HTML_NOTES']);
 in_array('kind', $props($tools(), 'create_note'), true) || $fail('library flag: missing note kind');
 mcp_server_name() === 'notes' || $fail('library flag: server name must be notes');
 

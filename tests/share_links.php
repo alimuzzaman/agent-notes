@@ -43,5 +43,14 @@ isset($o['domain']) && $fail('cookie has a Domain attribute (must be host-only)'
 $o['expires'] <= $now + 12 * 3600 + 5 || $fail('cookie outlives SHARE_COOKIE_TTL_HOURS (12h default)');
 share_cookie_options('AbCd1234', $now + 600)['expires'] <= $now + 600 || $fail('cookie outlives its link');
 
+// Collection links: absolute app note links in attributes become public-host paths; nothing else changes.
+$_ENV['APP_URL'] = 'https://notes.example.test';
+share_relative_links('<a href="https://notes.example.test/n/Ab1">x</a><img src=\'https://notes.example.test/n/Ab1/assets/f.png\'>')
+    === '<a href="/n/Ab1">x</a><img src=\'/n/Ab1/assets/f.png\'>' || $fail('collection links: app note URLs not made relative');
+share_relative_links('<a href="https://notes.example.test/dashboard">https://notes.example.test/n/Ab1</a>')
+    === '<a href="https://notes.example.test/dashboard">https://notes.example.test/n/Ab1</a>' || $fail('collection links: rewrote more than note link attributes');
+collection_share_cookie('xspeed-research') === 'an_cshare_xspeed-research' || $fail('collection cookie name changed');
+unset($_ENV['APP_URL']);
+
 echo $failed === 0 ? "share_links: 256-bit tokens, hash-only storage, bounded TTL, path-scoped cookie\n" : "share_links: $failed failing\n";
 exit($failed === 0 ? 0 : 1);

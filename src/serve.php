@@ -34,6 +34,7 @@ function serve_note(array $note, string $mode, ?array $share = null): never
         share_audit((int) $share['id'], (int) $note['id'], 'viewed');
     }
     $library = feature(Feature::NotesLibrary) && request_scope() === Scope::Full;
+    $collection = isset($share['collection']); // opened through a collection link
     if (note_format($note) === NoteFormat::Html) {
         if ($library && $mode === '') {
             library_headers();
@@ -57,7 +58,7 @@ function serve_note(array $note, string $mode, ?array $share = null): never
             text_response("PDF export is available for markdown notes only.\n", status: 404);
         }
         count_note_view($note);
-        text_response($note['content'], 'text/html; charset=utf-8');
+        text_response($collection ? share_relative_links($note['content']) : $note['content'], 'text/html; charset=utf-8');
     }
 
     if ($mode === '/raw' || ($mode === '' && wants_markdown())) {
@@ -72,7 +73,9 @@ function serve_note(array $note, string $mode, ?array $share = null): never
     }
     $note['views'] += count_note_view($note);
     http_response_code(200);
-    echo view('note', ['note' => $note, 'html' => markdown_to_html($note['content']), 'library' => $library]);
+    $html = markdown_to_html($note['content']);
+    $nav = $collection ? [['/n/c/' . $share['collection'], 'All notes in ' . $share['collection']], ...collection_neighbors($note)] : [];
+    echo view('note', ['note' => $note, 'html' => $collection ? share_relative_links($html) : $html, 'library' => $library, 'share_nav' => $nav]);
     exit;
 }
 
@@ -114,11 +117,14 @@ function public_scope_handle(string $path, string $method, string $rawPath): nev
     if (feature(Feature::NotesLibrary) && feature(Feature::ShareLinks) && str_starts_with($rawPath, '/m/')) {
         mockup_render($rawPath, public: true);
     }
+    if (feature(Feature::NotesLibrary) && feature(Feature::ShareLinks) && preg_match('#^/n/c/([a-z0-9][a-z0-9-]{0,119})$#D', $path, $m)) {
+        collection_share_index($m[1]);
+    }
     if (preg_match('#^/n/([A-Za-z0-9-]+)(?:(/raw|/download|/pdf)|/assets/([^/]+))?$#', $path, $m)) {
         $note = get_note($m[1]);
         $share = null;
         if ($note && note_visibility($note) !== Visibility::Public) {
-            $share = feature(Feature::ShareLinks) ? share_cookie_grants($note) : null;
+            $share = feature(Feature::ShareLinks) ? (share_cookie_grants($note) ?? collection_share_grants($note)) : null;
             $note = $share ? $note : null;
         }
         if ($note && ($m[3] ?? '') !== '') {

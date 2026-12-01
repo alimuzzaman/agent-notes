@@ -116,11 +116,14 @@ CREATE TABLE mockup_draft_files (
     FOREIGN KEY (mockup_id) REFERENCES mockups(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
--- FEATURE_SHARE_LINKS: read links to one tailnet note. Only sha256(token) is stored.
+-- FEATURE_SHARE_LINKS: read links to one tailnet note, one mockup version, or one Owner's collection.
+-- Only sha256(token) is stored.
 CREATE TABLE share_links (
     id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     note_id INT UNSIGNED NULL,
     mockup_version_id INT UNSIGNED NULL,
+    collection VARCHAR(120) CHARACTER SET ascii COLLATE ascii_bin NULL,
+    collection_user_id INT UNSIGNED NULL,
     token_hash CHAR(64) NOT NULL UNIQUE,
     created_by INT UNSIGNED NULL,
     created_via VARCHAR(10) NOT NULL,
@@ -131,6 +134,7 @@ CREATE TABLE share_links (
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (note_id) REFERENCES notes(id) ON DELETE CASCADE,
     CONSTRAINT fk_share_mockup_version FOREIGN KEY (mockup_version_id) REFERENCES mockup_versions(id) ON DELETE CASCADE,
+    CONSTRAINT fk_share_collection_user FOREIGN KEY (collection_user_id) REFERENCES users(id) ON DELETE CASCADE,
     FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

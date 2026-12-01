@@ -5,7 +5,8 @@ declare(strict_types=1);
 function library_notes(int $userId, array $filters, int $limit, int $offset): array
 {
     $liveShare = feature(Feature::ShareLinks)
-        ? 'EXISTS (SELECT 1 FROM share_links l WHERE l.note_id = notes.id AND l.revoked_at IS NULL AND l.expires_at > NOW())'
+        ? 'EXISTS (SELECT 1 FROM share_links l WHERE (l.note_id = notes.id OR (l.collection = notes.collection AND l.collection_user_id = notes.user_id))
+                   AND l.revoked_at IS NULL AND l.expires_at > NOW())'
         : '0';
     $sql = "SELECT slug, title, filename, size_bytes, views, created_at, updated_at, format, kind, collection,
                    visibility, token_name, {$liveShare} AS shared FROM notes WHERE user_id = ?";
@@ -113,6 +114,13 @@ function note_library_nav(array $note, ?array $viewer): array
         return $nav;
     }
     $nav[] = ['/n/c/' . $note['collection'] . '/', $note['collection']];
+    return [...$nav, ...collection_neighbors($note)];
+}
+
+/** Links to the previous and next note in $note's collection (same owner), in filename order. */
+function collection_neighbors(array $note): array
+{
+    $nav = [];
     foreach (['<' => 'Previous', '>' => 'Next'] as $operator => $label) {
         $order = $operator === '<' ? 'DESC' : 'ASC';
         $stmt = db()->prepare("SELECT slug, title FROM notes WHERE user_id = ? AND collection = ?

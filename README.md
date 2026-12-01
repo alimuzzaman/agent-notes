@@ -47,6 +47,28 @@ Get a token by registering (username + email + password, verified by an emailed 
 | `FEATURE_VISIBILITY` | `visibility: "tailnet" \| "public"` (default `tailnet`). Two listeners: the full app, and a read-only public host that serves only public notes and their assets. See [deploy/README.md](deploy/README.md). |
 | `FEATURE_TAILNET_TRUST` | Everyone who reaches the full app through the tailnet listener is signed in as one configured user (`TAILNET_TRUST_USER_EMAIL`, created as admin on first use). No codes, no mail: `MAIL_*` can stay empty. Agents still use API tokens from the dashboard. |
 | `FEATURE_SHARE_LINKS` | `create_share_link(slug, ttl_hours?)`, `list_share_links(slug?)`, `revoke_share_link(id)`, plus dashboard controls: expiring read links to one tailnet note, opened on the public host. Needs `FEATURE_VISIBILITY`. |
+| `FEATURE_NOTES_LIBRARY` | Needs `FEATURE_VISIBILITY` and `FEATURE_HTML_NOTES`. Adds `kind` and `collection` to the note tools, versioned mockups, and `append_note(slug, content, expected_length?)`: adds up to 64 KB to the end of a note you own, within `NOTE_MAX_BYTES`. With `FEATURE_SHARE_LINKS` too, `create_share_link(collection, ttl_hours?)` shares a whole collection and `list_share_links(kind: "collection")` lists those links. See [Long notes and collections](#long-notes-and-collections). |
+
+### Long notes and collections
+
+One tool call has to carry a note's whole body, and an agent can't emit a few hundred KB in one call. Send it in chunks instead:
+
+```
+create_note(title: "Findings", content: <first chunk>, collection: "xspeed-research")   → size_bytes: 65536
+append_note(slug: "<slug>", content: <second chunk>, expected_length: 65536)             → size_bytes: 131072
+append_note(slug: "<slug>", content: <third chunk>,  expected_length: 131072)            → …
+```
+
+Each chunk is at most 65536 bytes, appended as-is with no separator, and the note stays within `NOTE_MAX_BYTES` (1 MB by default). `expected_length` is optional: the note's `size_bytes` before this chunk. When it doesn't match, nothing is appended and the error gives the current size. A retried chunk that already landed (same chunk, same `expected_length`) comes back with `appended: false` and is not added twice.
+
+To share a set of notes with someone outside the tailnet, put them in one collection and make one link:
+
+```
+create_share_link(collection: "xspeed-research", ttl_hours: 72)
+→ { id, collection, note_count, expires_at, status, url: "https://<public host>/s/<token>" }
+```
+
+The link opens an index of the collection on the public host, then each note and page in it, with its images, read-only. The collection is read at every request: notes added to it later are included, and notes moved out or deleted drop out at once. Links between the notes work when written as `/n/<slug>` or as the full app URL (`APP_URL/n/<slug>`, rewritten to the public host for the reader); markdown notes also get index, previous and next links. Expiry, revocation (`revoke_share_link(id)`) and the URL-shown-once rule are the same as for one-note links.
 
 ## Agent discovery
 
@@ -125,5 +147,5 @@ RFC 8288 `Link` headers on `/` and `/docs` point at all of the above.
 - Assets: types come from magic bytes plus PHP's image parser, never from the declared type; names are server-made content hashes (no client text reaches a path); served with a fixed `Content-Type`, `nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`.
 - Visibility: the scope of a request is a FastCGI parameter set per listener by the web server, never a request header, and anything but `tailnet` is the public scope (`tests/scope.php`). The public scope is an allowlist router with no sessions; tailnet notes, expired and revoked share links and unknown paths all return the same 404.
 - Trusted tailnet (`FEATURE_TAILNET_TRUST`): the decision is `AGENT_NOTES_SCOPE === "tailnet"` from the web server, read directly (`tests/tailnet_trust.php`), so it is only as private as the tailnet listener. Turn it on only where everyone who can reach that listener may act as the admin. Sign-ins happen when a page needs a Member (`require_login()`, `/login`, `/register`), not on note views. Each creates a normal 7-day session; the sessions row (user, IP, user agent, time) and `users.last_login_*` are the audit trail. CSRF still applies, since tokens derive from the session cookie, which an HTML note can't read. With mail unset, emailed codes fail closed with a message instead of storing a code.
-- Share links: 256-bit tokens, stored as SHA-256, compared with `hash_equals`, checked for expiry and revocation on every request. The link swaps itself for an `HttpOnly`, host-only cookie scoped to `/n/<slug>` and redirects to the clean URL. With an `https` `PUBLIC_URL` the cookie is `Secure; SameSite=None`, because an HTML note's opaque origin makes its own image requests cross-site; with `http` it falls back to `Lax`, and images in HTML notes opened through a share link won't load. Guesses are rate-limited per IP; creation, opens, views and revocation are audited in `share_link_events` (time and a coarse client label, no tokens or IPs).
+- Share links: 256-bit tokens, stored as SHA-256, compared with `hash_equals`, checked for expiry and revocation on every request. The link swaps itself for an `HttpOnly`, host-only cookie scoped to `/n/<slug>` and redirects to the clean URL. A collection link's cookie is named `an_cshare_<collection>` and scoped to `/n`; it opens a note only when the note's owner and collection match the link's, checked on every request (`tests/collection_share.php`). With an `https` `PUBLIC_URL` the cookie is `Secure; SameSite=None`, because an HTML note's opaque origin makes its own image requests cross-site; with `http` it falls back to `Lax`, and images in HTML notes opened through a share link won't load. Guesses are rate-limited per IP; creation, opens, views and revocation are audited in `share_link_events` (time and a coarse client label, no tokens or IPs).
 - Markdown is rendered with unsafe links stripped and raw HTML escaped, except an attribute-free allowlist (`<details>`, `<summary>` and inline formatting tags) so notes can collapse long sections the way a gist does. `tests/raw_html_allowlist.php` guards it.

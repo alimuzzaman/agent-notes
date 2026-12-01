@@ -28,6 +28,8 @@ Agent Notes solves a simple problem: agents produce reports, analyses, and docum
 - upload_asset(slug, data, mime_type?) — base64 PNG/JPEG/GIF/WebP, default max 5 MB, type checked from the bytes, SVG refused. Returns path /n/<slug>/assets/<name> for ![alt](path) or <img src="path">. delete_asset(slug, name). Assets are deleted with their note.
 - visibility: "tailnet" (default) | "public" on create_note/update_note. Use "public" only when the note has no secrets, credentials, tokens, private hostnames/IPs, customer or personal data. Tailnet notes are "not found" on the public host.
 - create_share_link(slug, ttl_hours?) — one-time URL on the public host for one tailnet note, read-only, default 7 days, max 30. list_share_links(slug?), revoke_share_link(id).
+- append_note(slug, content, expected_length?) — add up to 64 KB to the end of your note (1 MB total). For a long body: create_note with the first chunk, then append_note the rest in order, passing expected_length = size_bytes from the previous result so a retry is not doubled.
+- create_share_link(collection, ttl_hours?) — one read-only link to every note in one of your collections, with an index page; notes added later are included. list_share_links(kind: "collection").
 
 ## Reading notes programmatically
 

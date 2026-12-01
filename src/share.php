@@ -8,6 +8,11 @@ declare(strict_types=1);
 // Flow: GET /s/<token> checks the link, sets a cookie holding the token (HttpOnly, host-only, Path=/n/<slug>)
 // and redirects to the clean /n/<slug>. After that the cookie is checked again on every request, so
 // revoking the link or deleting the note ends access at once. Only sha256(token) is stored.
+//
+// A collection link (FEATURE_NOTES_LIBRARY) opens every note its owner has in one collection, as that
+// collection is at request time. Its cookie is named after the collection and scoped to /n, so it reaches
+// /n/c/<collection> (the index) and every /n/<slug>, and is honoured only for a note whose owner and
+// collection match the link.
 
 const SHARE_COOKIE = 'an_share';
 
@@ -55,7 +60,7 @@ function share_url(string $token): string
     return (public_url() ?? app_url()) . '/s/' . $token;
 }
 
-function share_audit(?int $linkId, int $noteId, string $event, ?int $actorId = null): void
+function share_audit(?int $linkId, ?int $noteId, string $event, ?int $actorId = null): void
 {
     db()->prepare('INSERT INTO share_link_events (share_link_id, note_id, event, actor_user_id, client) VALUES (?, ?, ?, ?, ?)')
         ->execute([$linkId, $noteId, $event, $actorId, substr(ua_label($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 60)]);
@@ -88,19 +93,28 @@ function create_share_link(int $userId, string $slug, ?int $ttlHours, string $vi
     return [$link, null];
 }
 
-/** The Owner's links, newest first, optionally for one note or one link id. Never includes tokens. */
-function share_links_for(int $userId, ?string $slug = null, ?int $id = null, bool $mockups = false): array
+/**
+ * The Owner's links, newest first, optionally for one note (or mockup name, or collection) or one link id.
+ * Never includes tokens. Note, mockup and collection links are listed separately.
+ */
+function share_links_for(int $userId, ?string $slug = null, ?int $id = null, bool $mockups = false, bool $collections = false): array
 {
-    $target = $mockups ? 'm.name, m.title, v.number AS version' : 'n.slug, n.title';
-    $join = $mockups
-        ? 'JOIN mockup_versions v ON v.id = l.mockup_version_id JOIN mockups m ON m.id = v.mockup_id WHERE m.user_id = ?'
-        : 'JOIN notes n ON n.id = l.note_id WHERE n.user_id = ?';
+    $target = match (true) {
+        $mockups => 'm.name, m.title, v.number AS version',
+        $collections => 'l.collection',
+        default => 'n.slug, n.title',
+    };
+    $join = match (true) {
+        $mockups => 'JOIN mockup_versions v ON v.id = l.mockup_version_id JOIN mockups m ON m.id = v.mockup_id WHERE m.user_id = ?',
+        $collections => 'WHERE l.collection_user_id = ?',
+        default => 'JOIN notes n ON n.id = l.note_id WHERE n.user_id = ?',
+    };
     $sql = "SELECT l.id, {$target}, l.created_via, l.created_at, l.expires_at, l.revoked_at, l.last_used_at, l.use_count,
                    CASE WHEN l.revoked_at IS NOT NULL THEN 'revoked' WHEN l.expires_at <= NOW() THEN 'expired' ELSE 'active' END AS status
             FROM share_links l {$join}";
     $params = [$userId];
     if ($slug !== null) {
-        $sql .= $mockups ? ' AND m.name = ?' : ' AND n.slug = ?';
+        $sql .= $mockups ? ' AND m.name = ?' : ($collections ? ' AND l.collection = ?' : ' AND n.slug = ?');
         $params[] = $slug;
     }
     if ($id !== null) {
@@ -125,7 +139,7 @@ function revoke_share_link(int $userId, int $id): bool
                            WHERE l.id = ? AND n.user_id = ? AND l.revoked_at IS NULL');
     $stmt->execute([$id, $userId]);
     if ($stmt->rowCount() === 0) {
-        return feature(Feature::NotesLibrary) && revoke_mockup_share_link($userId, $id);
+        return feature(Feature::NotesLibrary) && (revoke_mockup_share_link($userId, $id) || revoke_collection_share_link($userId, $id));
     }
     $note = db()->prepare('SELECT note_id FROM share_links WHERE id = ?');
     $note->execute([$id]);
@@ -141,7 +155,7 @@ function share_link_by_token(string $token): ?array
     }
     $hash = hash('sha256', $token);
     $mockups = feature(Feature::NotesLibrary);
-    $target = $mockups ? ', l.mockup_version_id, m.id AS mockup_id, m.name, v.number' : '';
+    $target = $mockups ? ', l.mockup_version_id, m.id AS mockup_id, m.name, v.number, l.collection, l.collection_user_id' : '';
     $join = $mockups
         ? 'LEFT JOIN notes n ON n.id = l.note_id LEFT JOIN mockup_versions v ON v.id = l.mockup_version_id LEFT JOIN mockups m ON m.id = v.mockup_id'
         : 'JOIN notes n ON n.id = l.note_id';
@@ -192,6 +206,10 @@ function share_open(string $token): never
         mockup_share_audit((int) $link['id'], (int) $link['mockup_version_id'], 'opened');
         $path = mockup_url($link['name'], (int) $link['number']);
         setcookie(MOCKUP_SHARE_COOKIE, $token, share_cookie_path_options($path, (int) $link['expires_ts']));
+    } elseif (isset($link['collection'])) {
+        share_audit((int) $link['id'], null, 'opened');
+        $path = '/n/c/' . $link['collection'];
+        setcookie(collection_share_cookie($link['collection']), $token, share_cookie_path_options('/n', (int) $link['expires_ts']));
     } else {
         share_audit((int) $link['id'], (int) $link['note_id'], 'opened');
         $path = '/n/' . $link['slug'];
@@ -288,4 +306,99 @@ function mockup_share_grants(string $name, int $number): ?array
     }
     share_guess(count: true);
     return null;
+}
+
+/** One cookie per collection, so links to two collections can be open in one browser. Names are [a-z0-9-]. */
+function collection_share_cookie(string $collection): string
+{
+    return 'an_cshare_' . $collection;
+}
+
+/** @return array{0: ?array, 1: ?string} [link with its one-time 'url', error] */
+function create_collection_share_link(int $userId, string $collection, ?int $ttlHours): array
+{
+    if (public_url() === null) {
+        return [null, 'share links need PUBLIC_URL (the public host) to be configured'];
+    }
+    $stmt = db()->prepare('SELECT COUNT(*) FROM notes WHERE user_id = ? AND collection = ?');
+    $stmt->execute([$userId, $collection]);
+    $count = (int) $stmt->fetchColumn();
+    if ($count === 0) {
+        return [null, "collection '{$collection}' has no notes"];
+    }
+    [$hours, $error] = share_ttl_hours($ttlHours);
+    if ($error) {
+        return [null, $error];
+    }
+    [$token, $hash] = new_share_token();
+    db()->prepare("INSERT INTO share_links (collection, collection_user_id, token_hash, created_by, created_via, expires_at)
+                   VALUES (?, ?, ?, ?, 'mcp', NOW() + INTERVAL ? HOUR)")
+        ->execute([$collection, $userId, $hash, $userId, $hours]);
+    $id = (int) db()->lastInsertId();
+    share_audit($id, null, 'created', $userId);
+    $link = share_links_for($userId, null, $id, collections: true)[0];
+    return [$link + ['note_count' => $count, 'url' => share_url($token)], null];
+}
+
+function revoke_collection_share_link(int $userId, int $id): bool
+{
+    $stmt = db()->prepare('UPDATE share_links SET revoked_at = NOW() WHERE id = ? AND collection_user_id = ? AND revoked_at IS NULL');
+    $stmt->execute([$id, $userId]);
+    if (!$stmt->rowCount()) {
+        return false;
+    }
+    share_audit($id, null, 'revoked', $userId);
+    return true;
+}
+
+/** The live collection link this request's cookie for $collection carries, if any. Checked on every request. */
+function collection_share_link(string $collection): ?array
+{
+    $token = $_COOKIE[collection_share_cookie($collection)] ?? '';
+    if (!is_string($token) || $token === '' || share_guess(count: false)) {
+        return null;
+    }
+    $link = share_link_by_token($token);
+    if (isset($link['collection']) && $link['collection'] === $collection) {
+        return $link;
+    }
+    share_guess(count: true);
+    return null;
+}
+
+/** Does this request carry a live collection link covering $note: same owner, same collection? */
+function collection_share_grants(array $note): ?array
+{
+    if (!feature(Feature::NotesLibrary) || !is_string($note['collection'] ?? null)) {
+        return null;
+    }
+    $link = collection_share_link($note['collection']);
+    return $link && (int) $link['collection_user_id'] === (int) $note['user_id'] ? $link : null;
+}
+
+/** GET /n/c/<collection> on the public host: the index a collection link opens on. */
+function collection_share_index(string $collection): never
+{
+    $link = collection_share_link($collection);
+    if (!$link) {
+        public_not_found();
+    }
+    $stmt = db()->prepare('SELECT slug, title, format, size_bytes, updated_at FROM notes
+                           WHERE user_id = ? AND collection = ? ORDER BY filename, slug');
+    $stmt->execute([$link['collection_user_id'], $collection]);
+    $notes = $stmt->fetchAll();
+    header('Cache-Control: private, no-store');
+    header('X-Robots-Tag: ' . robots_tag());
+    echo view('share_collection', ['collection' => $collection, 'notes' => $notes]);
+    exit;
+}
+
+/**
+ * Under a collection link, note links written as the app's own URLs (APP_URL/n/...) in href/src
+ * attributes become root-relative, so they resolve on the public host, where the cookie applies.
+ */
+function share_relative_links(string $html): string
+{
+    $base = app_url('/n/');
+    return str_replace(['="' . $base, "='" . $base], ['="/n/', "='/n/"], $html);
 }
