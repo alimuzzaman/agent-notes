@@ -26,9 +26,10 @@
                 <input type="hidden" name="_csrf" value="<?= e(csrf_token()) ?>">
                 <input type="hidden" name="slug" value="<?= e($n['slug']) ?>">
                 <select name="ttl_hours" aria-label="Share link lifetime" class="text-xs rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 px-1.5 py-1.5">
-                    <?php foreach ([24 => '1 day', 168 => '7 days', 720 => '30 days'] as $h => $label): if ($h > env_int('SHARE_LINK_TTL_MAX_HOURS', 720)) continue; ?>
+                    <?php foreach (share_ttl_choices() as $h => $label): ?>
                     <option value="<?= $h ?>"<?= $h === share_ttl_hours(null)[0] ? ' selected' : '' ?>><?= $label ?></option>
                     <?php endforeach; ?>
+                    <option value="never">No expiry</option>
                 </select>
                 <button class="text-xs rounded-md border border-slate-300 dark:border-slate-600 px-2.5 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800">Share link</button>
             </form>
@@ -57,7 +58,7 @@
         <div class="flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-3 px-4 py-3">
             <div class="min-w-0 flex-1 basis-full sm:basis-auto">
                 <a href="/n/<?= e($l['slug']) ?>" class="font-medium hover:underline truncate block"><?= e($l['title']) ?></a>
-                <div class="text-xs text-slate-500 dark:text-slate-400">Expires <?= dt_tag($l['expires_at']) ?> · opened <?= (int) $l['use_count'] ?>×<?php if ($l['last_used_at']): ?>, last <?= dt_tag($l['last_used_at']) ?><?php endif; ?></div>
+                <div class="text-xs text-slate-500 dark:text-slate-400"><?php if ($l['never_expires']): ?>Never expires<?php else: ?>Expires <?= dt_tag($l['expires_at']) ?><?php endif; ?> · opened <?= (int) $l['use_count'] ?>×<?php if ($l['last_used_at']): ?>, last <?= dt_tag($l['last_used_at']) ?><?php endif; ?></div>
             </div>
             <form method="post" action="/share/revoke" onsubmit="return confirm('Revoke this share link? It stops working immediately.')">
                 <input type="hidden" name="_csrf" value="<?= e(csrf_token()) ?>">

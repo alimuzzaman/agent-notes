@@ -2,8 +2,9 @@
 
 declare(strict_types=1);
 
-// Share links (FEATURE_SHARE_LINKS, needs FEATURE_VISIBILITY): an expiring, revocable read link to one
-// tailnet note, opened on the public host by someone with no tailnet and no account.
+// Share links (FEATURE_SHARE_LINKS, needs FEATURE_VISIBILITY): a revocable read link to one tailnet note,
+// opened on the public host by someone with no tailnet and no account. It expires unless the Owner asks
+// for a note link that never does.
 //
 // Flow: GET /s/<token> checks the link, sets a cookie holding the token (HttpOnly, host-only, Path=/n/<slug>)
 // and redirects to the clean /n/<slug>. After that the cookie is checked again on every request, so
@@ -14,6 +15,9 @@ declare(strict_types=1);
 
 const SHARE_COOKIE = 'an_share';
 const SHARE_NO_STORE = 'private, no-store';
+// expires_at of a link that never expires. A real date keeps the column NOT NULL, so forgetting to set an
+// expiry is an error and never a permanent link. share_links_for() reports it as null.
+const SHARE_NEVER = '9999-12-31 23:59:59';
 
 /** @return array{0: string, 1: string} [token, sha256 hash] — 256 random bits */
 function new_share_token(): array
@@ -31,6 +35,23 @@ function share_ttl_hours(?int $requested): array
         return [null, "ttl_hours must be between 1 and {$max}"];
     }
     return [$hours, null];
+}
+
+/**
+ * Lifetimes the dashboard offers, hours => label. The default is always one of them, so the select never
+ * falls back to preselecting "No expiry".
+ *
+ * @return array<int, string>
+ */
+function share_ttl_choices(): array
+{
+    $choices = array_filter([24 => '1 day', 168 => '7 days', 720 => '30 days'], fn(int $h) => share_ttl_hours($h)[0] !== null, ARRAY_FILTER_USE_KEY);
+    $default = share_ttl_hours(null)[0];
+    if ($default !== null) {
+        $choices += [$default => "{$default} hours"];
+    }
+    ksort($choices);
+    return $choices;
 }
 
 function share_cookie_options(string $slug, int $linkExpiresAt): array
@@ -65,8 +86,12 @@ function share_audit(?int $linkId, ?int $noteId, string $event, ?int $actorId = 
         ->execute([$linkId, $noteId, $event, $actorId, substr(ua_label($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 60)]);
 }
 
-/** @return array{0: ?array, 1: ?string} [link with its one-time 'url', error] */
-function create_share_link(int $userId, string $slug, ?int $ttlHours, string $via): array
+/**
+ * A link to one note. $neverExpires makes one that works until it is revoked or the note is deleted.
+ *
+ * @return array{0: ?array, 1: ?string} [link with its one-time 'url', error]
+ */
+function create_share_link(int $userId, string $slug, ?int $ttlHours, string $via, bool $neverExpires = false): array
 {
     if (public_url() === null) {
         return [null, 'share links need PUBLIC_URL (the public host) to be configured'];
@@ -78,13 +103,16 @@ function create_share_link(int $userId, string $slug, ?int $ttlHours, string $vi
     if (note_visibility($note) === Visibility::Public) {
         return [null, 'this note is already public; share its url instead'];
     }
+    if ($neverExpires && $ttlHours !== null) {
+        return [null, 'pass ttl_hours or never_expires, not both'];
+    }
     [$hours, $error] = share_ttl_hours($ttlHours);
     if ($error) {
         return [null, $error];
     }
     [$token, $hash] = new_share_token();
-    db()->prepare('INSERT INTO share_links (note_id, token_hash, created_by, created_via, expires_at) VALUES (?, ?, ?, ?, NOW() + INTERVAL ? HOUR)')
-        ->execute([$note['id'], $hash, $userId, $via, $hours]);
+    db()->prepare('INSERT INTO share_links (note_id, token_hash, created_by, created_via, expires_at) VALUES (?, ?, ?, ?, IF(?, ?, NOW() + INTERVAL ? HOUR))')
+        ->execute([$note['id'], $hash, $userId, $via, (int) $neverExpires, SHARE_NEVER, $hours]);
     $id = (int) db()->lastInsertId();
     share_audit($id, (int) $note['id'], 'created', $userId);
     $link = share_links_for($userId, null, $id)[0];
@@ -94,7 +122,8 @@ function create_share_link(int $userId, string $slug, ?int $ttlHours, string $vi
 
 /**
  * The Owner's links, newest first, optionally for one note (or mockup name, or collection) or one link id.
- * Never includes tokens. Note, mockup and collection links are listed separately.
+ * Never includes tokens. Note, mockup and collection links are listed separately. A link that never expires
+ * has never_expires true and expires_at null.
  */
 function share_links_for(int $userId, ?string $slug = null, ?int $id = null, bool $mockups = false, bool $collections = false): array
 {
@@ -129,7 +158,10 @@ function share_links_for(int $userId, ?string $slug = null, ?int $id = null, boo
         $stmt->execute($params);
         array_push($rows, ...$stmt->fetchAll());
     }
-    return array_map(fn($r) => ['id' => (int) $r['id'], 'use_count' => (int) $r['use_count']] + $r, $rows);
+    return array_map(function (array $r): array {
+        $never = $r['expires_at'] === SHARE_NEVER;
+        return ['id' => (int) $r['id'], 'use_count' => (int) $r['use_count'], 'expires_at' => $never ? null : $r['expires_at'], 'never_expires' => $never] + $r;
+    }, $rows);
 }
 
 function revoke_share_link(int $userId, int $id): bool
@@ -158,7 +190,8 @@ function share_link_by_token(string $token): ?array
     $join = $mockups
         ? 'LEFT JOIN notes n ON n.id = l.note_id LEFT JOIN mockup_versions v ON v.id = l.mockup_version_id LEFT JOIN mockups m ON m.id = v.mockup_id'
         : 'JOIN notes n ON n.id = l.note_id';
-    $stmt = db()->prepare("SELECT l.id, l.note_id, l.token_hash, UNIX_TIMESTAMP(l.expires_at) AS expires_ts, n.slug {$target}
+    // expires_ts only bounds the cookie. MariaDB 11.4 has no UNIX_TIMESTAMP() past 2038, so cap it at a year.
+    $stmt = db()->prepare("SELECT l.id, l.note_id, l.token_hash, UNIX_TIMESTAMP(LEAST(l.expires_at, NOW() + INTERVAL 1 YEAR)) AS expires_ts, n.slug {$target}
                            FROM share_links l {$join}
                            WHERE l.token_hash = ? AND l.revoked_at IS NULL AND l.expires_at > NOW()");
     $stmt->execute([$hash]);

@@ -381,6 +381,50 @@ try {
     check(fixture_http($public, '/n/' . $first['slug'], $legacyCookie)[0] === 404, 'Note link opens nothing else.');
     check($call('list_share_links')['count'] === 1, 'Note link listed as before.');
 
+    // Links that never expire: asked for by name, one note only, and still revocable at once.
+    $expires = fn(int $id): string => $pdo->query("SELECT expires_at FROM share_links WHERE id = {$id}")->fetchColumn();
+    check($legacy['never_expires'] === false && $legacy['expires_at'] === $expires($legacy['id'])
+        && abs(strtotime($legacy['expires_at'] . ' UTC') - time() - 168 * 3600) < 60, 'A link made without an expiry still lasts 7 days.');
+    check($call('create_share_link', ['slug' => $loose['slug'], 'never_expires' => false])['never_expires'] === false, 'never_expires false is an ordinary link.');
+    foreach ([['slug' => $loose['slug'], 'never_expires' => 'true'], ['slug' => $loose['slug'], 'never_expires' => 1],
+              ['slug' => $loose['slug'], 'never_expires' => true, 'ttl_hours' => 24], ['slug' => $public1['slug'], 'never_expires' => true],
+              ['collection' => 'research', 'never_expires' => true], ['never_expires' => true]] as $args) {
+        $call('create_share_link', $args, true);
+    }
+    // Refused before the mockup is looked up, so this one need not exist.
+    check($call('create_share_link', ['name' => 'some-mockup', 'never_expires' => true], true)['error'] === 'never_expires works only with slug', 'Mockup links cannot be permanent.');
+    fixture_mcp($tailnet, $other, 'create_share_link', ['slug' => $loose['slug'], 'never_expires' => true], true);
+    check((int) $pdo->query("SELECT COUNT(*) FROM share_links WHERE expires_at > NOW() + INTERVAL 1 YEAR")->fetchColumn() === 0, 'Nothing so far made a permanent link.');
+    $never = $call('create_share_link', ['slug' => $loose['slug'], 'never_expires' => true]);
+    check($never['never_expires'] === true && $never['expires_at'] === null && $never['status'] === 'active', 'A permanent link is active with no expiry date.');
+    [$status, $headers] = fixture_http($public, parse_url($never['url'], PHP_URL_PATH));
+    check($status === 303 && preg_match('/expires=([^;]+)/i', $headers['set-cookie'], $m) && abs(strtotime($m[1]) - time() - 12 * 3600) < 60,
+        'Its cookie lasts the usual 12 hours: ' . ($headers['set-cookie'] ?? ''));
+    $neverCookie = ['Cookie: ' . explode(';', $headers['set-cookie'])[0]];
+    check(fixture_http($public, '/n/' . $loose['slug'], $neverCookie)[0] === 200, 'A permanent link opens its note.');
+    check(fixture_http($public, '/n/' . $first['slug'], $neverCookie)[0] === 404, 'A permanent link opens nothing else.');
+    check(fixture_http($public, parse_url($never['url'], PHP_URL_PATH))[0] === 303, 'Opening it again renews the cookie.');
+    $listed = array_column($call('list_share_links', ['slug' => $loose['slug']])['links'], null, 'id')[$never['id']];
+    check($listed['status'] === 'active' && $listed['never_expires'] === true && $listed['expires_at'] === null && $listed['use_count'] === 2, 'A permanent link is listed as active.');
+    $signedIn = ["Cookie: an_session={$session}"];
+    [, , $body] = fixture_http($tailnet, '/dashboard', $signedIn);
+    check(substr_count($body, 'Never expires') === 1 && !str_contains($body, '9999') , 'The dashboard shows it.');
+    check(preg_match('~<select name="ttl_hours".*?</select>~s', $body, $select) === 1 && preg_match_all('~<option value="(\w+)"( selected)?>~', $select[0], $options) === 4
+        && $options[1] === ['24', '168', '720', 'never'] && $options[2] === ['', ' selected', '', ''], 'The dashboard offers no expiry last and keeps 7 days selected.');
+    $csrf = hash_hmac('sha256', 'csrf', $session);
+    $form = function (string $ttl) use ($tailnet, $signedIn, $csrf, $loose, $pdo): array {
+        $body = fixture_http($tailnet, '/share/create', $signedIn, http_build_query(['_csrf' => $csrf, 'slug' => $loose['slug'], 'ttl_hours' => $ttl]))[2];
+        return [$pdo->query('SELECT expires_at FROM share_links ORDER BY id DESC LIMIT 1')->fetchColumn(), str_contains($body, '<time ')];
+    };
+    check($form('never') === ['9999-12-31 23:59:59', false], 'The dashboard makes a permanent link and shows no date.');
+    foreach (['24' => 24, '' => 168, 'Never' => 168] as $ttl => $hours) {
+        [$at, $dated] = $form((string) $ttl);
+        check($dated && abs(strtotime("{$at} UTC") - time() - $hours * 3600) < 60, "Dashboard choice '{$ttl}' expires in {$hours} hours.");
+    }
+    $call('revoke_share_link', ['id' => $never['id']]);
+    check(fixture_http($public, '/n/' . $loose['slug'], $neverCookie)[0] === 404
+        && fixture_http($public, parse_url($never['url'], PHP_URL_PATH))[0] === 404, 'Revoking a permanent link closes it at once.');
+
     // PDF cache: a rendering is stored only while the row still holds the title and body it came from.
     require "{$root}/src/bootstrap.php"; // the fixture copy has no .env
     $_ENV = [

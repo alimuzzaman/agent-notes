@@ -2,7 +2,7 @@
     <h1 class="text-2xl font-bold mb-2">Share link created</h1>
     <p class="text-slate-600 dark:text-slate-400 text-sm mb-6">
         This link is shown <strong class="text-slate-900 dark:text-white">only once</strong>. Anyone holding it can read
-        <strong class="text-slate-900 dark:text-white"><?= e($link['title']) ?></strong> until <?= dt_tag($link['expires_at']) ?>, so send it only to the person it is for.
+        <strong class="text-slate-900 dark:text-white"><?= e($link['title']) ?></strong> <?php if ($link['never_expires']): ?>until you revoke it or delete the note<?php else: ?>until <?= dt_tag($link['expires_at']) ?><?php endif; ?>, so send it only to the person it is for.
         You can revoke it from the dashboard at any time.
     </p>
     <?= cmd_block($link['url'], 'Share link') ?>

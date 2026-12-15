@@ -117,12 +117,13 @@ function mcp_feature_tools(array $tools): array
         $maxHours = env_int('SHARE_LINK_TTL_MAX_HOURS', 720);
         $byName['create_share_link'] = [
             'name' => 'create_share_link',
-            'description' => "Make an expiring read-only link to one of your tailnet notes, for someone with no network access or account. The link opens that note and its images on the public host and nothing else. The URL is returned only once; treat it like a password. Revoke it with revoke_share_link.",
+            'description' => "Make a read-only link to one of your tailnet notes, for someone with no network access or account. The link opens that note and its images on the public host and nothing else. The URL is returned only once; treat it like a password. Revoke it with revoke_share_link.",
             'inputSchema' => [
                 'type' => 'object',
                 'properties' => [
                     'slug' => $slug,
                     'ttl_hours' => ['type' => 'integer', 'description' => "Hours until the link expires (default {$default}, max {$maxHours})"],
+                    'never_expires' => ['type' => 'boolean', 'description' => 'true makes a note link that works until you revoke it or delete the note. Use it only when a person asked for a permanent link. Not with ttl_hours; notes only.'],
                 ],
                 'required' => ['slug'],
             ],
@@ -538,6 +539,13 @@ function mcp_feature_tool_call(mixed $id, string $tool, array $args, int $userId
                 if ($ttl !== null && !is_int($ttl)) {
                     mcp_tool_result($id, ['error' => 'ttl_hours must be an integer'], true);
                 }
+                $never = $args['never_expires'] ?? false;
+                if (!is_bool($never)) {
+                    mcp_tool_result($id, ['error' => 'never_expires must be true or false'], true);
+                }
+                if ($never && $slug === '') {
+                    mcp_tool_result($id, ['error' => 'never_expires works only with slug'], true);
+                }
                 if (feature(Feature::NotesLibrary) && array_key_exists('collection', $args)) {
                     if (array_key_exists('slug', $args) || array_key_exists('name', $args)) {
                         mcp_tool_result($id, ['error' => 'Pass one of slug, name or collection.'], true);
@@ -559,12 +567,13 @@ function mcp_feature_tool_call(mixed $id, string $tool, array $args, int $userId
                     if ($slug === '') {
                         mcp_tool_result($id, ['error' => 'slug is required'], true);
                     }
-                    [$link, $error] = create_share_link($userId, $slug, $ttl, 'mcp');
+                    [$link, $error] = create_share_link($userId, $slug, $ttl, 'mcp', $never);
                 }
                 if ($error) {
                     mcp_tool_result($id, ['error' => $error], true);
                 }
-                mcp_tool_result($id, ['message' => 'Share link created. This is the only time its URL is shown; send it only to the person it is for.'] + $link);
+                mcp_tool_result($id, ['message' => 'Share link created. This is the only time its URL is shown; send it only to the person it is for.'
+                    . ($never ? ' It never expires: it works until you revoke it or delete the note.' : '')] + $link);
             case 'list_share_links':
                 if (feature(Feature::NotesLibrary) && (array_key_exists('collection', $args) || ($args['kind'] ?? null) === 'collection')) {
                     $collection = $args['collection'] ?? null;

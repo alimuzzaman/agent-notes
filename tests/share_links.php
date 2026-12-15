@@ -30,7 +30,12 @@ $_ENV['SHARE_LINK_TTL_DEFAULT_HOURS'] = '24';
 $_ENV['SHARE_LINK_TTL_MAX_HOURS'] = '48';
 share_ttl_hours(null) === [24, null] || $fail('SHARE_LINK_TTL_DEFAULT_HOURS ignored');
 share_ttl_hours(49)[1] !== null || $fail('SHARE_LINK_TTL_MAX_HOURS ignored');
+// The dashboard always offers the default lifetime, or its "No expiry" option would be preselected.
+share_ttl_choices() === [24 => '1 day'] || $fail('choices over the maximum offered');
+$_ENV['SHARE_LINK_TTL_MAX_HOURS'] = '12';
+share_ttl_choices() === [12 => '12 hours'] || $fail('a maximum under a day leaves no lifetime to choose');
 unset($_ENV['SHARE_LINK_TTL_DEFAULT_HOURS'], $_ENV['SHARE_LINK_TTL_MAX_HOURS']);
+share_ttl_choices() === [24 => '1 day', 168 => '7 days', 720 => '30 days'] || $fail('default choices changed');
 
 // The cookie: one note's path, unreadable to scripts, short-lived, never longer than the link.
 $_ENV['PUBLIC_URL'] = 'https://share.example.test';

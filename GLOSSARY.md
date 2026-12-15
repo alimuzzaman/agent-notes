@@ -33,5 +33,5 @@ Whether a note is `tailnet` (Full app only, the default) or `public` (also on th
 _Avoid_: Privacy, access level
 
 **Share link**:
-An expiring, revocable URL that lets one Reader with no network access or account read one tailnet note on the Public host.
+A revocable URL, expiring unless its Owner asked for one that never does, that lets one Reader with no network access or account read one tailnet note on the Public host.
 _Avoid_: Magic link, autologin

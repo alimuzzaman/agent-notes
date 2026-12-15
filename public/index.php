@@ -378,7 +378,7 @@ if ($path === '/share/create' && $method === 'POST' && feature(Feature::ShareLin
     $user = require_login();
     csrf_check();
     $hours = isset($_POST['ttl_hours']) && ctype_digit((string) $_POST['ttl_hours']) ? (int) $_POST['ttl_hours'] : null;
-    [$link, $error] = create_share_link((int) $user['id'], (string) ($_POST['slug'] ?? ''), $hours, 'dashboard');
+    [$link, $error] = create_share_link((int) $user['id'], (string) ($_POST['slug'] ?? ''), $hours, 'dashboard', ($_POST['ttl_hours'] ?? null) === 'never');
     if ($error) {
         render('error', ['title' => 'Share link not created', 'message' => ucfirst($error) . '.']);
     }

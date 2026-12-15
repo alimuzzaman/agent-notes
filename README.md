@@ -46,7 +46,7 @@ Get a token by registering (username + email + password, verified by an emailed 
 | `FEATURE_ASSETS` | `upload_asset(slug, data, mime_type?)` and `delete_asset(slug, name)`: base64 PNG/JPEG/GIF/WebP up to `ASSET_MAX_BYTES` (5 MB), typed by magic bytes, SVG refused. Returns `/n/<slug>/assets/<name>` for markdown or HTML. Stored on disk outside `public/`, deleted with the note. |
 | `FEATURE_VISIBILITY` | `visibility: "tailnet" \| "public"` (default `tailnet`). Two listeners: the full app, and a read-only public host that serves only public notes and their assets. See [deploy/README.md](deploy/README.md). |
 | `FEATURE_TAILNET_TRUST` | Everyone who reaches the full app through the tailnet listener is signed in as one configured user (`TAILNET_TRUST_USER_EMAIL`, created as admin on first use). No codes, no mail: `MAIL_*` can stay empty. Agents still use API tokens from the dashboard. |
-| `FEATURE_SHARE_LINKS` | `create_share_link(slug, ttl_hours?)`, `list_share_links(slug?)`, `revoke_share_link(id)`, plus dashboard controls: expiring read links to one tailnet note, opened on the public host. Needs `FEATURE_VISIBILITY`. |
+| `FEATURE_SHARE_LINKS` | `create_share_link(slug, ttl_hours?, never_expires?)`, `list_share_links(slug?)`, `revoke_share_link(id)`, plus dashboard controls: read links to one tailnet note, opened on the public host. They expire unless you ask for one that never does. Needs `FEATURE_VISIBILITY`. |
 | `FEATURE_NOTES_LIBRARY` | Needs `FEATURE_VISIBILITY` and `FEATURE_HTML_NOTES`. Adds `kind` and `collection` to the note tools, versioned mockups, and `append_note(slug, content, expected_length?)`: adds up to 64 KB to the end of a note you own, within `NOTE_MAX_BYTES`. With `FEATURE_SHARE_LINKS` too, `create_share_link(collection, ttl_hours?)` shares a whole collection and `list_share_links(kind: "collection")` lists those links. See [Long notes and collections](#long-notes-and-collections). |
 
 ### Long notes and collections
@@ -73,7 +73,7 @@ create_share_link(collection: "xspeed-research", ttl_hours: 72)
 → { id, collection, note_count, expires_at, status, url: "https://<public host>/s/<token>" }
 ```
 
-The link opens an index of the collection on the public host, then each note and page in it, with its images, read-only. The collection is read at every request: notes added to it later are included, and notes moved out or deleted drop out at once. Links between the notes work when written as `/n/<slug>` or as the full app URL (`APP_URL/n/<slug>`, rewritten to the public host for the reader); markdown notes also get index, previous and next links. Expiry, revocation (`revoke_share_link(id)`) and the URL-shown-once rule are the same as for one-note links.
+The link opens an index of the collection on the public host, then each note and page in it, with its images, read-only. The collection is read at every request: notes added to it later are included, and notes moved out or deleted drop out at once. Links between the notes work when written as `/n/<slug>` or as the full app URL (`APP_URL/n/<slug>`, rewritten to the public host for the reader); markdown notes also get index, previous and next links. Expiry, revocation (`revoke_share_link(id)`) and the URL-shown-once rule are the same as for one-note links, except that a collection link always expires.
 
 ## Agent discovery
 
@@ -131,7 +131,7 @@ RFC 8288 `Link` headers on `/` and `/docs` point at all of the above.
 | `FEATURE_VISIBILITY` | false | Tailnet/public split; requires the two-listener setup |
 | `PUBLIC_URL` | — | Base URL of the public host, e.g. `https://share.example.com` |
 | `FEATURE_SHARE_LINKS` | false | Share links (needs `FEATURE_VISIBILITY`) |
-| `SHARE_LINK_TTL_DEFAULT_HOURS` / `SHARE_LINK_TTL_MAX_HOURS` | 168 / 720 | Share link lifetime: default 7 days, max 30 |
+| `SHARE_LINK_TTL_DEFAULT_HOURS` / `SHARE_LINK_TTL_MAX_HOURS` | 168 / 720 | Share link lifetime: default 7 days, max 30. The maximum does not stop `never_expires`, which makes a note link that works until it is revoked |
 | `SHARE_COOKIE_TTL_HOURS` | 12 | Lifetime of the cookie a share link swaps itself for |
 | `SHARE_LINK_RATE_PER_MIN` | 30 | Share-token guesses per IP per minute |
 | `FEATURE_TAILNET_TRUST` | false | Sign tailnet-listener visitors in as one user, no email |
