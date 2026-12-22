@@ -2,6 +2,117 @@
 
 declare(strict_types=1);
 
+/**
+ * Streams a .zip of every note owned by $userId: a Markdown note as .md with its metadata as YAML
+ * front matter, an HTML note as .html, and each note's images under the path the note embeds them by.
+ * The caller passes the id of the signed-in Member — never a request parameter — and the single query
+ * below is the only data source, so nothing of another user's can get in. Mockups are not included.
+ */
+function user_notes_export(int $userId): never
+{
+    // All of them: list_notes() caps at 200, and the busiest account already has more than that.
+    // ponytail: one buffered query; the largest account is ~6 MB of markdown. Iterate by id if that ever grows 50x.
+    $stmt = db()->prepare(
+        'SELECT ' . note_columns() . ' FROM notes WHERE user_id = ? ORDER BY created_at, id'
+    );
+    $stmt->execute([$userId]);
+    $notes = $stmt->fetchAll();
+    if (!$notes) {
+        redirect('/dashboard');
+    }
+
+    $tmp = tempnam(sys_get_temp_dir(), 'an-export-');
+    if ($tmp === false) {
+        error_log('user_notes_export: cannot create temp file');
+        text_response('Export failed. Please try again.', status: 500);
+    }
+    register_shutdown_function(fn() => is_file($tmp) && unlink($tmp)); // runs even if the client aborts
+    $zip = new ZipArchive();
+    if ($zip->open($tmp, ZipArchive::OVERWRITE) !== true) {
+        error_log('user_notes_export: cannot open temp zip');
+        text_response('Export failed. Please try again.', status: 500);
+    }
+
+    $used = [];
+    foreach ($notes as $note) {
+        $name = export_entry_name($note, $used);
+        $zip->addFromString($name, note_format($note) === NoteFormat::Html ? export_note_html($note) : export_note_markdown($note));
+        $zip->setMtimeName($name, (int) strtotime($note['updated_at'] . ' UTC'));
+        foreach (feature(Feature::Assets) ? list_assets($note) : [] as $asset) {
+            $entry = ltrim(asset_path($note, $asset['name']), '/');
+            $zip->addFile(asset_dir((int) $note['id']) . '/' . $asset['name'], $entry);
+            $zip->setCompressionName($entry, ZipArchive::CM_STORE); // images are already compressed
+        }
+    }
+    if (!$zip->close()) {
+        error_log('user_notes_export: zip close failed');
+        text_response('Export failed. Please try again.', status: 500);
+    }
+
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="agent-notes-export-' . gmdate('Y-m-d') . '.zip"');
+    header('Content-Length: ' . filesize($tmp));
+    header('Cache-Control: no-store, private'); // personal data: never cache in a shared proxy
+    readfile($tmp);
+    exit;
+}
+
+/**
+ * A flat, collision-free entry name: "<filename>.md", or "<filename>-<slug>.md" when an earlier note
+ * took that name (.html for an HTML note). Both parts are re-sanitised to [A-Za-z0-9-], so no entry
+ * can carry "../" or "/".
+ * $used is keyed lowercase so names stay distinct on case-insensitive filesystems too.
+ */
+function export_entry_name(array $note, array &$used): string
+{
+    $base = preg_replace('/[^a-z0-9-]+/', '', strtolower((string) $note['filename'])) ?: 'note';
+    $slug = preg_replace('/[^A-Za-z0-9-]+/', '', (string) $note['slug']);
+    $ext = '.' . note_format($note)->extension();
+    $name = $base . $ext;
+    for ($n = 1; isset($used[strtolower($name)]); $n++) {
+        $name = $base . '-' . $slug . ($n > 1 ? '-' . $n : '') . $ext;
+    }
+    $used[strtolower($name)] = true;
+    return $name;
+}
+
+/** The note's markdown, prefixed with YAML front matter carrying its URL and metadata. */
+function export_note_markdown(array $note): string
+{
+    return "---\n" . export_note_metadata($note) . "---\n\n" . $note['content'];
+}
+
+/**
+ * The HTML note's document unchanged, then its metadata in a trailing comment: front matter would show
+ * as text and put the page in quirks mode. No value can end the comment, because "<" and ">" are escaped.
+ */
+function export_note_html(array $note): string
+{
+    return $note['content'] . "\n<!--\n" . export_note_metadata($note) . "-->\n";
+}
+
+/** The note's URL and metadata as YAML lines. */
+function export_note_metadata(array $note): string
+{
+    $iso = fn(string $v) => gmdate('Y-m-d\TH:i:s\Z', (int) strtotime($v . ' UTC')); // DB datetimes are UTC
+    // json_encode yields a valid YAML double-quoted scalar, so any title (quotes, colons, "---") stays inert.
+    $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | (note_format($note) === NoteFormat::Html ? JSON_HEX_TAG : 0);
+    $quote = fn(string $v) => json_encode($v, $flags);
+    $optional = '';
+    foreach (['visibility', 'collection'] as $key) { // selected only when their feature is on
+        $optional .= isset($note[$key]) ? "{$key}: " . $quote($note[$key]) . "\n" : '';
+    }
+    return 'title: ' . $quote($note['title']) . "\n"
+        . 'url: ' . $quote(note_url($note['slug'], $note['visibility'] ?? null)) . "\n"
+        . 'slug: ' . $quote($note['slug']) . "\n"
+        . 'filename: ' . $quote($note['filename'] . '.' . note_format($note)->extension()) . "\n"
+        . 'created_at: ' . $iso($note['created_at']) . "\n"
+        . 'updated_at: ' . $iso($note['updated_at']) . "\n"
+        . 'views: ' . (int) $note['views'] . "\n"
+        . 'size_bytes: ' . (int) $note['size_bytes'] . "\n"
+        . $optional;
+}
+
 /** Streams a mysqldump of the app database as a .sql download (admin only). */
 function admin_db_export(): never
 {
