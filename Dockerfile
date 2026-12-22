@@ -7,8 +7,10 @@ COPY composer.json composer.lock ./
 RUN composer install --no-dev --optimize-autoloader --no-interaction --no-progress --no-scripts
 
 FROM php:8.2-fpm-alpine AS app
-RUN docker-php-ext-install pdo_mysql \
-    && apk add --no-cache mariadb-client
+RUN apk add --no-cache mariadb-client libzip \
+    && apk add --no-cache --virtual .zip-build libzip-dev \
+    && docker-php-ext-install pdo_mysql zip \
+    && apk del .zip-build
 WORKDIR /app
 COPY --from=vendor /app/vendor /app/vendor
 COPY . /app

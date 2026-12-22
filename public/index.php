@@ -271,6 +271,11 @@ if ($path === '/register') {
     }
     if ($method === 'POST') {
         $email = strtolower(trim($_POST['email'] ?? ''));
+        // Honeypot (views/register.php): people never see the field, form-filling bots fill it. Answer exactly
+        // like a real signup so the bot learns nothing, but create no account and send no mail.
+        if (trim((string) ($_POST['website'] ?? '')) !== '') {
+            render('verify', ['title' => 'Verify your email', 'email' => $email, 'error' => null, 'notice' => 'We sent a 6-digit code to your email.']);
+        }
         $error = register_user($_POST['username'] ?? '', $email, $_POST['password'] ?? '');
         if ($error === 'MAIL_FAILED') {
             render('verify', ['title' => 'Verify your email', 'email' => $email, 'error' => 'Your account was created, but we could not send the email. Use "Resend code" in a minute.', 'notice' => null]);
@@ -367,6 +372,7 @@ if ($path === '/dashboard') {
         'title' => 'Dashboard',
         'user' => $user,
         'notes' => $notes,
+        'note_total' => count_notes((int) $user['id']), // the list above stops at 200; the heading must not
         'tokens' => $stmt->fetchAll(),
         'share_links' => feature(Feature::ShareLinks) ? share_links_for((int) $user['id']) : [],
         'settings_error' => null,
@@ -406,11 +412,21 @@ if ($path === '/settings' && $method === 'POST') {
         'title' => 'Dashboard',
         'user' => $user,
         'notes' => $notes,
+        'note_total' => count_notes((int) $user['id']), // the list above stops at 200; the heading must not
         'tokens' => $stmt->fetchAll(),
         'share_links' => feature(Feature::ShareLinks) ? share_links_for((int) $user['id']) : [],
         'settings_error' => $error,
         'settings_saved' => false,
     ]);
+}
+
+if ($path === '/notes/export' && $method === 'POST') {
+    $user = require_login();
+    csrf_check();
+    if (rate_limited('export:' . $user['id'], 10, 600)) {
+        text_response('Too many exports. Please wait a few minutes.', status: 429);
+    }
+    user_notes_export((int) $user['id']); // the session's own id only — no request input picks the user
 }
 
 if ($path === '/notes/delete' && $method === 'POST') {
@@ -516,6 +532,7 @@ if (preg_match('#^/admin/user/(\d+)$#', $path, $m)) {
         'title' => 'Admin · ' . $target['email'],
         'target' => $target,
         'notes' => list_notes((int) $target['id'], 200),
+        'note_total' => count_notes((int) $target['id']),
         'tokens' => $stmt->fetchAll(),
     ]);
 }

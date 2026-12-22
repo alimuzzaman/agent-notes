@@ -6,27 +6,6 @@ declare(strict_types=1);
 
 $dbPort = getenv('NOTES_LIBRARY_TEST_MYSQL_PORT');
 if (!$dbPort || !ctype_digit($dbPort) || (int) $dbPort === 3306) {
-    $name = ['name' => 'other-owner'];
-    fixture_mcp($tailnet, $other, 'create_mockup', $name + ['title' => 'Other owner']);
-    fixture_mcp($tailnet, $other, 'put_mockup_files', $name + ['files' => [
-        ['path' => 'private.txt', 'text' => 'private owner bytes'],
-        ['path' => 'shared.txt', 'text' => 'shared bytes'],
-    ]]);
-    fixture_mcp($tailnet, $other, 'commit_mockup', $name + ['message' => 'Owner deletion fixture']);
-    $call('create_mockup', ['name' => 'survives', 'title' => 'Survives']);
-    $call('put_mockup_files', ['name' => 'survives', 'files' => [['path' => 'shared.txt', 'text' => 'shared bytes']]]);
-    $otherSession = bin2hex(random_bytes(16));
-    $pdo->prepare('INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (2, ?, NOW() + INTERVAL 1 HOUR)')
-        ->execute([hash('sha256', $otherSession)]);
-    [$status] = fixture_http($tailnet, '/account/delete', ["Cookie: an_session={$otherSession}"],
-        http_build_query(['_csrf' => hash_hmac('sha256', 'csrf', $otherSession)]));
-    check($status === 302 || $status === 303, 'Account deletion completes.');
-    check(fixture_http($tailnet, '/m/other-owner/@1/')[0] === 404, 'Deleting the owner removes the mockup.');
-    $privateHash = hash('sha256', 'private owner bytes');
-    $sharedHash = hash('sha256', 'shared bytes');
-    check(!is_file("{$root}/assets/mockups/" . substr($privateHash, 0, 2) . "/{$privateHash}"), 'Deleting the owner purges unique blobs.');
-    check(is_file("{$root}/assets/mockups/" . substr($sharedHash, 0, 2) . "/{$sharedHash}"), 'Deleting the owner preserves another owner’s references.');
-
     echo "notes_library: skipped (set NOTES_LIBRARY_TEST_MYSQL_PORT to a disposable local MySQL port)\n";
     exit;
 }
@@ -113,13 +92,15 @@ try {
 
     $tailnet = fixture_port();
     $public = fixture_port();
-    foreach (['tailnet' => $tailnet, 'public' => $public] as $scope => $port) {
+    $trusted = fixture_port(); // the tailnet listener with FEATURE_TAILNET_TRUST, signing visitors in as user 2
+    foreach (['tailnet' => $tailnet, 'public' => $public, 'trusted' => $trusted] as $scope => $port) {
         $env = [
             'DB_HOST' => '127.0.0.1', 'DB_PORT' => $dbPort, 'DB_DATABASE' => $database, 'DB_USERNAME' => 'root',
             'FEATURE_NOTES_LIBRARY' => 'true', 'FEATURE_VISIBILITY' => 'true', 'FEATURE_HTML_NOTES' => 'true',
             'FEATURE_ASSETS' => 'true', 'FEATURE_SHARE_LINKS' => 'true', 'RATE_LIMIT_PER_MIN' => '300',
             'APP_URL' => "http://127.0.0.1:{$tailnet}", 'PUBLIC_URL' => "https://127.0.0.1:{$public}",
-            'ASSET_STORAGE_PATH' => "{$root}/assets", 'FIXTURE_SCOPE' => $scope,
+            'ASSET_STORAGE_PATH' => "{$root}/assets", 'FIXTURE_SCOPE' => $scope === 'public' ? 'public' : 'tailnet',
+            'FEATURE_TAILNET_TRUST' => $scope === 'trusted' ? 'true' : 'false', 'TAILNET_TRUST_USER_EMAIL' => 'other@example.test',
         ];
         $log = "{$root}/{$scope}.log";
         $cmd = [PHP_BINARY, '-d', 'variables_order=EGPCS', '-d', 'display_errors=0', '-S', "127.0.0.1:{$port}", "{$root}/serve.php"];
@@ -272,6 +253,77 @@ try {
     $call('delete_mockup', $name);
     clearstatcache(true, $blob);
     check(!is_file($blob), 'Delete removes blobs without references.');
+
+    // Export: every note of the session's user and nobody else's, HTML and images included.
+    $asset = $call('upload_asset', ['slug' => $note['slug'], 'data' => $png]);
+    $users = fn(): int => (int) $pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
+    $export = function (int $port, string $session, string $extra = '') use ($root): array {
+        [$status, $headers, $body] = fixture_http($port, '/notes/export', ["Cookie: an_session={$session}"],
+            http_build_query(['_csrf' => hash_hmac('sha256', 'csrf', $session)]) . $extra);
+        check($status === 200 && $headers['content-type'] === 'application/zip', "Export returned HTTP {$status}: " . substr($body, 0, 250));
+        check(str_contains($headers['cache-control'], 'no-store'), 'Export must not be cached.');
+        file_put_contents("{$root}/export.zip", $body);
+        $zip = new ZipArchive();
+        check($zip->open("{$root}/export.zip") === true, 'Export is a readable zip.');
+        $files = [];
+        for ($i = 0; $i < $zip->numFiles; $i++) {
+            $files[$zip->getNameIndex($i)] = $zip->getFromIndex($i);
+        }
+        $zip->close();
+        ksort($files);
+        return $files;
+    };
+    $files = $export($tailnet, $session, '&user_id=2&id=2');
+    $image = ltrim($asset['path'], '/');
+    check(array_keys($files) === ['00-first.md', '01-next.html', $image, 'public-html.html'], 'Export entries: ' . implode(', ', array_keys($files)));
+    check(str_starts_with($files['00-first.md'], "---\ntitle: \"Searchable report\"\n") && str_ends_with($files['00-first.md'], "---\n\nquartzite findings")
+        && str_contains($files['00-first.md'], 'collection: "bench"'), 'Markdown export carries front matter.');
+    check(str_starts_with($files['01-next.html'], "<h1>Page fixture</h1>\n<!--\ntitle: \"Updated page\""), 'HTML export keeps the document first.');
+    check(str_contains($files['public-html.html'], "url: \"https://127.0.0.1:{$public}/n/{$external['slug']}\""), 'Export records the public URL.');
+    check($files[$image] === base64_decode($png), 'Export carries the image bytes.');
+    check(fixture_http($tailnet, '/notes/export', $sessionHeader, '_csrf=wrong')[0] === 419, 'Export needs the CSRF token.');
+    check(fixture_http($public, '/notes/export', $sessionHeader, http_build_query(['_csrf' => hash_hmac('sha256', 'csrf', $session)]))[0] === 404, 'Export is closed on the public host.');
+    check(fixture_http($tailnet, '/notes/export', [], '')[1]['location'] === '/login', 'Export needs a sign-in.');
+    [, , $body] = fixture_http($tailnet, '/dashboard', $sessionHeader);
+    check(str_contains($body, '(3)</span>') && str_contains($body, 'It leaves out mockups.') && !str_contains($body, 'being discontinued'), 'Dashboard shows the total, the export and no shutdown banner.');
+
+    // With tailnet trust the visitor is signed in without a form, and the export is that user's own.
+    check(fixture_http($trusted, '/notes/export', [], '')[0] === 419, 'An automatic sign-in alone cannot start an export.');
+    [$status, $headers] = fixture_http($trusted, '/dashboard');
+    check($status === 200 && preg_match('/an_session=([^;]+)/', $headers['set-cookie'] ?? '', $m) === 1, 'Tailnet trust signs in on the dashboard.');
+    $files = $export($trusted, $m[1]);
+    check(array_keys($files) === ['other-owner-fixture.md'], 'Trusted export entries: ' . implode(', ', array_keys($files)));
+
+    // Signup honeypot: a filled field gets the normal page and no account; tailnet trust never reaches the form.
+    $before = $users();
+    $signup = fn(string $user, string $trap): string => http_build_query(['username' => $user, 'email' => "{$user}@example.test", 'password' => 'fixture-password-1', 'website' => $trap]);
+    [$status, , $body] = fixture_http($tailnet, '/register', [], $signup('robot', 'https://spam.example'));
+    check($status === 200 && str_contains($body, 'We sent a 6-digit code') && $users() === $before, 'Honeypot creates no account.');
+    fixture_http($tailnet, '/register', [], $signup('person', ''));
+    check($users() === $before + 1, 'An empty honeypot still registers.');
+    check(fixture_http($trusted, '/register', [], $signup('robot', 'https://spam.example'))[1]['location'] === '/dashboard' && $users() === $before + 1, 'Tailnet trust redirects before the honeypot.');
+
+    $name = ['name' => 'other-owner'];
+    fixture_mcp($tailnet, $other, 'create_mockup', $name + ['title' => 'Other owner']);
+    fixture_mcp($tailnet, $other, 'put_mockup_files', $name + ['files' => [
+        ['path' => 'private.txt', 'text' => 'private owner bytes'],
+        ['path' => 'shared.txt', 'text' => 'shared bytes'],
+    ]]);
+    fixture_mcp($tailnet, $other, 'commit_mockup', $name + ['message' => 'Owner deletion fixture']);
+    $call('create_mockup', ['name' => 'survives', 'title' => 'Survives']);
+    $call('put_mockup_files', ['name' => 'survives', 'files' => [['path' => 'shared.txt', 'text' => 'shared bytes']]]);
+    $otherSession = bin2hex(random_bytes(16));
+    $pdo->prepare('INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (2, ?, NOW() + INTERVAL 1 HOUR)')
+        ->execute([hash('sha256', $otherSession)]);
+    [$status] = fixture_http($tailnet, '/account/delete', ["Cookie: an_session={$otherSession}"],
+        http_build_query(['_csrf' => hash_hmac('sha256', 'csrf', $otherSession)]));
+    check($status === 302 || $status === 303, 'Account deletion completes.');
+    check(fixture_http($tailnet, '/m/other-owner/@1/')[0] === 404, 'Deleting the owner removes the mockup.');
+    $privateHash = hash('sha256', 'private owner bytes');
+    $sharedHash = hash('sha256', 'shared bytes');
+    check(!is_file("{$root}/assets/mockups/" . substr($privateHash, 0, 2) . "/{$privateHash}"), 'Deleting the owner purges unique blobs.');
+    check(is_file("{$root}/assets/mockups/" . substr($sharedHash, 0, 2) . "/{$sharedHash}"), 'Deleting the owner preserves another owner’s references.');
+
     echo "notes_library: note and mockup MCP, indexes, sandboxed content, limits and scoped shares passed\n";
 } finally {
     foreach ($servers as $server) {
